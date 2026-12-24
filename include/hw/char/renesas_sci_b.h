@@ -42,6 +42,7 @@ struct RenesasSCIBState {
     QEMUTimer *tx_timer;
     int64_t tx_end;
     bool tx_busy;
+    bool tx_loading;            /* the first character is not in TSR yet */
     uint8_t tx_shift;
     uint8_t tx[RENESAS_SCI_B_FIFO];
     unsigned tx_count;

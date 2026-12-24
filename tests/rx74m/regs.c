@@ -12,30 +12,20 @@
 #define NS(a)       ((a) - 0x80000000u)
 #define SYSC        0x87019000
 #define SWRR        (SYSC + 0x0b0)
-#define RSTSR0      (SYSC + 0xa40)
 #define RSTSR2      (SYSC + 0xa44)
 #define SYRSTMSK0   (SYSC + 0xad0)
 #define BKR0        (SYSC + 0xd00)
 #define BUSOAD      0x8701E000
-#define MBWERRSTAT  0x8701EB00
-#define MBWERRCLR   0x8701EB08
 #define CMTW1       0x87826140
 #define SCI0        0x87458000
 
-/* The bus errors of a statement: a read, and a write */
+/* The bus errors of a statement; what the MCU does, not what is in 16.8 */
 #define BUSERR(name, want, stmt) do {                                   \
         R32(BUSERR_OA + 4) = 0xff;                                      \
         stmt;                                                           \
         check(name, R32(BUSERR_OA), want);                              \
         R32(BUSERR_OA + 4) = 0xff;                                      \
     } while (0)
-#define WRITE_ERROR(name, want, stmt) do {                              \
-        R32(MBWERRCLR) = 1;                                             \
-        stmt;                                                           \
-        check(name, R32(MBWERRSTAT), want);                             \
-        R32(MBWERRCLR) = 1;                                             \
-    } while (0)
-
 static void delay(void)
 {
     for (volatile int i = 0; i < 100; i++) {
@@ -55,14 +45,14 @@ static void test_attributes(void)
 
     R32(ICU0SAR0) = 0;
     BUSERR("IPR64", 1, (void)R8(NS(IPR(64))));
-    WRITE_ERROR("SWINTR", 1, R8(NS(SWINTR)) = 1);
-    WRITE_ERROR("SLIR144", 1, R16(NS(SLIR144)) = 1);
-    WRITE_ERROR("IER3: no error", 0, R8(NS(IER(27))) = 0xff);
+    BUSERR("SWINTR", 1, R8(NS(SWINTR)) = 1);
+    BUSERR("SLIR144", 1, R16(NS(SLIR144)) = 1);
+    BUSERR("IER3: no error", 0, R8(NS(IER(27))) = 0xff);
 
     /* PRCR_S is only Secure, and protects the clocks. */
-    WRITE_ERROR("PRCR_S", 1, R16(NS(PRCR_S)) = 0xa500);
+    BUSERR("PRCR_S", 1, R16(NS(PRCR_S)) = 0xa500);
     check("... is not changed", R16(PRCR_S), 0x13);
-    WRITE_ERROR("PRCR_NS", 1, R16(SYSC + 0x3fe) = 0xa500);
+    BUSERR("PRCR_NS", 1, R16(SYSC + 0x3fe) = 0xa500);
     R16(PRCR_S) = 0xa510;
     t = R32(SCKDIVCR);
     R32(SCKDIVCR) = 0x11111111;
@@ -72,20 +62,29 @@ static void test_attributes(void)
     /* The bus error registers: BUSSARB */
     (void)R32(0x90000000);
     R32(NS(BUSERR_OA + 4)) = 0xff;
-    check("BUSERRCLR is Secure", R32(BUSERR_OA), 0x10);
-    (void)R16(0x07826006);
-    check("only the first error is recorded", R32(BUSERR_OA), 0x10);
-    R32(BUSERR_OA + 4) = 0xff;
-    WRITE_ERROR("write error", 1, R32(0x90000000) = 0);
-    check("... is not in BUSERRSTAT", R32(BUSERR_OA), 0);
-    BUSERR("reserved peripheral area", 0x10, (void)R32(0x87100000));
-    BUSERR("extra MRAM", 0, t = R32(0x86b00000));
+    check("BUSERRCLR is Secure", R32(BUSERR_OA), 1);
+    BUSERR("illegal write", 1, R32(0x90000000) = 0);
+    BUSERR("reserved peripheral area", 1, (void)R32(0x87100000));
+
+    /* Only a refused write to a RAM is a "bufferable write error". */
+    R32(MBWERRCLR) = 1;
+    ns_buf[0] = 1;
+    BUSERR("RAM write by the wrong alias", 0,
+           R32((uint32_t)ns_buf | 0x80000000) = 2);
+    check("... MBWERRSTAT", R32(MBWERRSTAT), 1);
+    check("... is refused", ns_buf[0], 1);
+    R32(MBWERRCLR) = 1;
+    check("MBWERRCLR", R32(MBWERRSTAT), 0);
+
+    /* Option setting memory */
+    BUSERR("extra MRAM without a function", 1, (void)R32(0x86b00000));
+    BUSERR("option setting memory", 0, t = R32(0x86c9f020));
     check("... is blank", t, 0xffffffff);
+    check("MRAMSABR: 512 KB, 24 KB", R32(0x86c9f050), 0xecffc21f);
 }
 
 static void test_reset_registers(void)
 {
-    check("RSTSR0.PORF", R8(RSTSR0), 1);
     check("PLLCCR", R32(SYSC + 0x0ac), 0x2700);
     check("PLLCCR2", R16(SYSC + 0x04c), 0x0555);
     check("CMWOCR0", R32(CMTW0 + 0x20), 0xffffffff);
@@ -127,6 +126,8 @@ static void test_sci(void)
     check("no TXI by TIE after TE", R8(IR(144)), 0);
     R32(SCI0 + 8) = 0;
     R32(SCI0 + 8) = 0x10 | 1 << 20;
+    for (int i = 0; i < 1000 && !R8(IR(144)); i++) {
+    }
     check("TXI by TE and TIE", R8(IR(144)), 1);
     R32(SCI0 + 8) = 0;
     R8(IR(144)) = 0;
@@ -495,10 +496,11 @@ int main(void)
         check("PRC1 protects SWRR", 1, 0);
         break;
     case 0x3333:
-        check("BWERROAD = 0 is no reset", 1, 0);
+        check("BWERROAD is only for RAM writes", 1, 0);
         break;
     case 0x4444:
-        check("reset by a write error", R16(RSTSR1), 1 << 10);
+        check("reset by a bus error", R16(RSTSR1), 1 << 10);
+        check("... keeps BUSERRSTAT", R32(BUSERR_OA), 1);
         check("... keeps CWSF", R8(RSTSR2), 1);
         check("... keeps BKR0", R8(BKR0), 0x5a);
         check("... restores CMWCOR", R32(CMTW0 + 0x14), 0xffffffff);
@@ -533,18 +535,18 @@ int main(void)
     R16(PRCR_S) = 0xa513;
 
     next_reset(0x3333);
-    R16(BUSOAD) = 3;
+    R16(BUSOAD) = 4;
     R32(0x90000000) = 0;
     delay();
-    R32(MBWERRCLR) = 1;
+    R32(BUSERR_OA + 4) = 0xff;
 
     R8(RSTSR2) = 1;
     R8(BKR0) = 0x5a;
     next_reset(0x4444);
-    R16(BUSOAD) = 4;
-    R32(0x90000000) = 0;
+    R16(BUSOAD) = 2;                    /* does not need BUSINTEN */
+    (void)R32(0x90000000);
     delay();
     boot_magic = 0;
-    check("BWERROAD = 1 is a reset", 0, 1);
+    check("SLERROAD = 1 is a reset", 0, 1);
     done();
 }

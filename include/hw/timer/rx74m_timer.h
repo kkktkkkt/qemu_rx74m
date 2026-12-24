@@ -77,7 +77,7 @@ struct RX74MTimerState {
     struct {
         uint8_t rr;
         uint16_t cr;
-        uint16_t flags;         /* UNDFF, REFEF: survive a reset */
+        uint16_t flags;         /* UNDFF, REFEF */
         uint8_t rcr;
         uint8_t cstpr;
         uint8_t written;        /* the registers which are locked now */

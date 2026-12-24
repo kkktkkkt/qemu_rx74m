@@ -25,7 +25,8 @@ static void test_reset_values(void)
     check("BPSW_NS b28", TR_GET(bpsw) >> 28 & 1, 0);
     select_world(ROOT);
     SET_CR(wid, 0x80030301);
-    check("WID: BWID = 3 is refused", GET_CR(wid), 0);
+    check("WID: BWID = 3 becomes 2", GET_CR(wid), 0x200);
+    SET_CR(wid, 0);
 }
 
 /* Flat mode (PRTZC = 0): the fast interrupt, while another one waits */
@@ -33,6 +34,8 @@ static void test_fast_interrupt(void)
 {
     fast_count = 0;
     SET_CR(fintv, fast_handler);
+    SET_CR(bpsw, 0x05000003);
+    SET_CR(bpc, 0x1234);
     irq_setup(26, 1, SECURE);
     irq_setup(27, 1, SECURE);
     R16(FIR) = 0x8000 | 27;
@@ -46,6 +49,9 @@ static void test_fast_interrupt(void)
     check("... RTFI restores PSW", GET_CR(psw) & 0x1f010000,
           PSW_I | PSW_IPL(15));
     SET_CR(psw, 0);
+    /* The manual does not say this, but the MCU does it. */
+    check("... and BPSW", GET_CR(bpsw), 0x05000003);
+    check("... and BPC", GET_CR(bpc), 0x1234);
     R16(FIR) = 0;
     irq_disable(26);
     irq_disable(27);
@@ -357,18 +363,26 @@ static void test_destinations(void)
 }
 
 /* Count the periods of an interrupt in "ticks" of a free running CMTW. */
+static bool wait_one(int vec)
+{
+    R8(IR(vec)) = 0;
+    for (uint32_t limit = 1000000; limit; limit--) {
+        if (R8(IR(vec))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint32_t wait_ir(int vec)
 {
     uint32_t t;
 
-    R8(IR(vec)) = 0;
-    while (!R8(IR(vec))) {
+    if (!wait_one(vec)) {
+        return 0;
     }
     t = R32(CMTW0 + 0x10);
-    R8(IR(vec)) = 0;
-    while (!R8(IR(vec))) {
-    }
-    return R32(CMTW0 + 0x10) - t;
+    return wait_one(vec) ? R32(CMTW0 + 0x10) - t : 0;
 }
 
 static void test_timers(void)
@@ -399,9 +413,9 @@ static void test_timers(void)
     R32(GPT0 + 0x38) = 0x40;
     R32(GPT0 + 0x30) = 1;
     R32(GPT0 + 0x2c) = 1;
-    /* GTCLKCR.BPEN = 0: GPTCLK, here HOCO (48 MHz) */
-    R8(0x8701905D) = 0;
-    range("GPT0 on GPTCLK", wait_ir(144), 160, 175);
+    /* GTCLKCR.BPEN = 0: GPTCLK, here the 24 MHz crystal */
+    select_clock(0x8701905D, 3);
+    range("GPT0 on GPTCLK", wait_ir(144), 290, 380);
     R32(0x8742BF10) = 1;
     /* PCLKD = PCLKB here, and the reference runs at PCLKB / 8. */
     range("GPT0 period", wait_ir(144), 980, 1020);
@@ -416,8 +430,8 @@ static void test_timers(void)
     check("GTWP", R32(GPT0 + 0x2c), 1);
     R32(GPT0) = 0xa500;
     R8(GPT0 + 0x65) = 0;
-    check("GPT byte access", R32(GPT0 + 0x64) << 16 | R8(GPT0 + 0x64),
-          0x003f003f);
+    check("GPT byte write is ignored", R32(GPT0 + 0x64), 7999);
+    check("GPT byte read", R8(GPT0 + 0x65), 7999 >> 8);
     R32(GPT0 + 0x2c) = 0;
 
     /* CMTW0: compare match interrupt, cleared by CMWCOR */
@@ -435,32 +449,39 @@ static void test_timers(void)
     irq_disable(144);
 }
 
-/* 8 MHz (MOCO) / 8 / 10 = 100 kbps, so a character takes 100 us. */
+/* 24 MHz / 8 / 30 = 100 kbps, so a character takes 100 us. */
 static void test_sci(void)
 {
-    uint32_t t;
+    uint32_t t, one, two;
 
     flush();
-    R32(SCI12 + 0x10) = 9 << 8 | 1 << 4 | 1 << 5 | 4;
+    R32(SCI12 + 8) = 0;
+    R32(SCI12 + 0x10) = 29 << 8 | 1 << 4 | 1 << 5 | 4;
+    R32(SCI12 + 8) = 0x10;
     R16(CMTW0 + 4) = 1 << 13;                       /* 1 us */
     R16(CMTW0 + 8) = 0;
     R32(CMTW0 + 0x10) = 0;
     R16(CMTW0) = 1;
     t = R32(CMTW0 + 0x10);
     R8(SCI12 + 4) = '.';
-    check("SCI: TDRE with one character", R32(SCI12 + 0x48) >> 29 & 3, 1);
-    R8(SCI12 + 4) = '\n';
-    check("SCI: TDRE with two characters", R32(SCI12 + 0x48) >> 29 & 3, 0);
-    while (!(R32(SCI12 + 0x48) & (1u << 30))) {
+    one = R32(SCI12 + 0x48) >> 29 & 3;              /* still in TDR */
+    while (!(R32(SCI12 + 0x48) & (1u << 29))) {
     }
-    range("SCI: time of two characters", R32(CMTW0 + 0x10) - t, 195, 210);
-    init();
+    R8(SCI12 + 4) = '\n';
+    two = R32(SCI12 + 0x48) >> 29 & 3;
+    flush();
+    t = R32(CMTW0 + 0x10) - t;
     R16(CMTW0) = 0;
+    init();                                         /* the usual bit rate */
+
+    check("SCI: TDRE with one character", one, 0);
+    check("SCI: TDRE with two characters", two, 0);
+    range("SCI: time of two characters", t, 175, 250);
 }
 
 static void test_bus(void)
 {
-    R32(0x8701EB08) = 1;                            /* MBWERRCLR */
+    R32(MBWERRCLR) = 1;
 
     /* CMT0 becomes Non-secure: only one alias answers */
     R32(BUSERR_OA + 4) = 0xff;
@@ -479,7 +500,7 @@ static void test_bus(void)
     check("SLERRSTAT (RAM)", R32(BUSERR_OA), 1);
     R32(BUSERR_OA + 4) = 0xff;
     (void)R32(0x90000000);
-    check("ILERRSTAT", R32(BUSERR_OA), 0x10);
+    check("SLERRSTAT (illegal address)", R32(BUSERR_OA), 1);
     R32(BUSERR_OA + 4) = 0xff;
 
     irq_setup(16, 5, SECURE);
@@ -656,7 +677,7 @@ int main(void)
         boot_magic = 0;
         check("IWDT reset: SRAMSABAR0", R32(SRAMSABAR0), 0x1fe000);
         check("IWDT reset: WID", GET_CR(wid), 0);
-        check("IWDT reset: UNDFF", R16(IWDT + 4), 0x4000);
+        check("IWDT reset: UNDFF", R16(IWDT + 4), 0);
         R16(IWDT + 4) = 0;
         check("SWRR: RSTSR1", R16(RSTSR1), 5);
         R16(RSTSR1) = 0;

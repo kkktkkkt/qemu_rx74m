@@ -138,6 +138,10 @@ void rx_cpu_do_interrupt(CPUState *cs)
 
     if (vec == RX_EXCP_FIR) {
         env->psw_pm = env->psw_i = env->psw_u = 0;
+        /* Not in the manual, but the RX74M does it. */
+        env->fir_active = env->v3e;
+        env->fir_bpsw = env->bpsw;
+        env->fir_bpc = env->bpc;
         env->bpc = save_pc;
         env->bpsw = save_psw;
         env->pc = env->fintv;

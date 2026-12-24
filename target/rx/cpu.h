@@ -171,6 +171,11 @@ typedef struct CPUArchState {
     int64_t acc_gu[2];          /* accumulator bits 71-64, sign extended */
     uint32_t li;                /* MOVLI/MOVCO link flag */
 
+    /* BPSW and BPC from before a fast interrupt; RTFI restores them. */
+    bool fir_active;
+    uint32_t fir_bpsw;
+    uint32_t fir_bpc;
+
     /*
      * Protect Zone. isp, intb, extb, bpsw and bpc hold the registers of the
      * running world; world_regs[] holds those of the other two worlds.

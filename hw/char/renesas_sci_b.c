@@ -64,14 +64,10 @@ static bool sci_b_has_fifo(RenesasSCIBState *s)
     return s->regs[R_SCR3] & SCR3_FM;
 }
 
-/* The time of one character on the line */
-static int64_t sci_b_char_ns(RenesasSCIBState *s)
+/* The time of some bits on the line */
+static int64_t sci_b_bits_ns(RenesasSCIBState *s, int bits)
 {
-    uint32_t scr2 = s->regs[R_SCR2], scr3 = s->regs[R_SCR3];
-    int chr = extract32(scr3, 8, 2);
-    /* Start bit, data, parity and stop bits */
-    int bits = 1 + (chr == 3 ? 7 : chr == 2 ? 8 : 9) +
-               !!(s->regs[R_SCR1] & SCR1_PE) + (scr3 & SCR3_STOP ? 2 : 1);
+    uint32_t scr2 = s->regs[R_SCR2];
     /* Clocks of the baud rate generator per bit, twice: 2^(2n-1) is 1/2 */
     uint64_t clocks = scr2 & SCR2_ABCSE2 ? 8 : scr2 & SCR2_ABCSE ? 12 :
                       64 >> (!!(scr2 & SCR2_BGDM) + !!(scr2 & SCR2_ABCS));
@@ -82,6 +78,18 @@ static int64_t sci_b_char_ns(RenesasSCIBState *s)
         clocks = clocks * 256 / extract32(scr2, 24, 8);
     }
     return muldiv64(clocks, NANOSECONDS_PER_SECOND / 2, MAX(s->clk_hz, 1));
+}
+
+/* The time of one character */
+static int64_t sci_b_char_ns(RenesasSCIBState *s)
+{
+    uint32_t scr3 = s->regs[R_SCR3];
+    int chr = extract32(scr3, 8, 2);
+
+    /* Start bit, data, parity and stop bits */
+    return sci_b_bits_ns(s, 1 + (chr == 3 ? 7 : chr == 2 ? 8 : 9) +
+                         !!(s->regs[R_SCR1] & SCR1_PE) +
+                         (scr3 & SCR3_STOP ? 2 : 1));
 }
 
 /* Move the next character to the shifter, if there is one. */
@@ -107,15 +115,18 @@ static void sci_b_tx_done(void *opaque)
 {
     RenesasSCIBState *s = opaque;
 
-    /* Blocks the emulation, which is fine for a console. */
-    qemu_chr_fe_write_all(&s->chr, &s->tx_shift, 1);
+    if (!s->tx_loading) {
+        /* Blocks the emulation, which is fine for a console. */
+        qemu_chr_fe_write_all(&s->chr, &s->tx_shift, 1);
+    }
+    s->tx_loading = false;
     sci_b_tx_next(s, s->tx_end);
 }
 
 static void sci_b_tx_abort(RenesasSCIBState *s)
 {
     timer_del(s->tx_timer);
-    s->tx_busy = false;
+    s->tx_busy = s->tx_loading = false;
     s->tx_count = 0;
 }
 
@@ -255,7 +266,15 @@ static void sci_b_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         }
         s->tx[s->tx_count++] = val;
         if (!s->tx_busy) {
-            sci_b_tx_next(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            /*
+             * An idle transmitter takes the character from TDR in the next
+             * bit time or two. The RX74M needed 1 to 2; this uses 1.
+             */
+            s->tx_busy = s->tx_loading = true;
+            s->tx_end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                        sci_b_bits_ns(s, 1);
+            timer_mod(s->tx_timer, s->tx_end);
+            sci_b_update_tei(s);
         }
         return;
     case R_SCR0:

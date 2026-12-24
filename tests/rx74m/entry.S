@@ -50,7 +50,7 @@ _\w\()x_fill:
     trcall  #3
     nop
 _\w\()x_undef:
-    .byte   0x01, 0x01, 0x01, 0x01
+    .byte   0x7f, 0x9f          /* 01h would be DBT, for the debugger */
     trcall  #3
 _\w\()x_trrte:
     trrte
@@ -185,9 +185,9 @@ _\w\()x_rstr:
     mvfc    fpsw, r5
     trcall  #3
 _\w\()x_smovf:
-    mov.l   #0x02050000, r2
-    mov.l   #0x02058000, r1
-    mov.l   #0x8000, r3
+    mov.l   #0x02080000, r2
+    mov.l   #0x020c0000, r1
+    mov.l   #0x40000, r3
 _\w\()x_smovf2:
     smovf
     trcall  #3
