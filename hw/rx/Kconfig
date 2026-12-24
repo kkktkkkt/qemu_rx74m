@@ -11,3 +11,11 @@ config RX_GDBSIM
     depends on RX && FDT
     select DEVICE_TREE
     select RX62N_MCU
+
+config RX74M
+    bool
+    default y
+    depends on RX
+    select RX_ICUM
+    select RX74M_TIMER
+    select RENESAS_SCI_B
