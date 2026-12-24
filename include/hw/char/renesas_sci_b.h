@@ -35,6 +35,17 @@ struct RenesasSCIBState {
     uint32_t regs[RENESAS_SCI_B_SIZE / 4];
     uint8_t rx[RENESAS_SCI_B_FIFO];
     unsigned rx_count;
+
+    /* Transmission: tx[] is TDR or the FIFO, tx_shift is in the shifter */
+    QEMUTimer *tx_timer;
+    int64_t tx_end;
+    bool tx_busy;
+    uint8_t tx_shift;
+    uint8_t tx[RENESAS_SCI_B_FIFO];
+    unsigned tx_count;
+
+    /* SCICLK, set by the SoC */
+    uint32_t clk_hz;
 };
 
 #endif

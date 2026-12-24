@@ -480,6 +480,10 @@ static void test_timers(void)
     R32(GPT0 + 0x38) = 0x40;
     R32(GPT0 + 0x30) = 1;
     R32(GPT0 + 0x2c) = 1;
+    /* GTCLKCR.BPEN = 0: GPTCLK, here HOCO (48 MHz) */
+    R8(0x8701905D) = 0;
+    range("GPT0 on GPTCLK", wait_ir(144), 160, 175);
+    R32(0x8742BF10) = 1;
     /* PCLKD = PCLKB here, and the reference runs at PCLKB / 8. */
     range("GPT0 period", wait_ir(144), 980, 1020);
     check("PIR", R8(PIR0 + 0x107 / 8) >> 7, 1);
@@ -510,6 +514,28 @@ static void test_timers(void)
     range("CMTW0 is cleared", R32(CMTW0 + 0x10), 0, 100);
     R16(CMTW0) = 0;
     irq_disable(144);
+}
+
+/* 8 MHz (MOCO) / 8 / 10 = 100 kbps, so a character takes 100 us. */
+static void test_sci(void)
+{
+    uint32_t t;
+
+    while (!(R32(SCI12 + 0x48) & (1u << 30))) {
+    }
+    R16(CMTW0 + 4) = 1 << 13;                       /* 1 us */
+    R16(CMTW0 + 8) = 0;
+    R32(CMTW0 + 0x10) = 0;
+    R16(CMTW0) = 1;
+    t = R32(CMTW0 + 0x10);
+    R8(SCI12 + 4) = '.';
+    check("SCI: TDRE with one character", R32(SCI12 + 0x48) >> 29 & 3, 1);
+    R8(SCI12 + 4) = '\n';
+    check("SCI: TDRE with two characters", R32(SCI12 + 0x48) >> 29 & 3, 0);
+    while (!(R32(SCI12 + 0x48) & (1u << 30))) {
+    }
+    range("SCI: time of two characters", R32(CMTW0 + 0x10) - t, 195, 210);
+    R16(CMTW0) = 0;
 }
 
 static void test_bus(void)
@@ -697,6 +723,7 @@ static void test_watchdog(void)
 
 int main(void)
 {
+    R32(SCI12 + 0x10) = 9 << 8 | 1 << 4 | 1 << 5 | 4;
     R32(SCI12 + 8) = 0x10;
     R16(PRCR_S) = 0xa510;
 
@@ -733,6 +760,7 @@ int main(void)
     test_int();
     test_interrupts();
     test_timers();
+    test_sci();
     test_bus();
     test_instructions();
     test_dfpu();

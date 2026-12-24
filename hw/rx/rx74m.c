@@ -80,6 +80,10 @@
 #define   A_MOSCCR          (A_SYSTEM + 0x032)
 #define   A_HOCOCR          (A_SYSTEM + 0x036)
 #define   A_OSCSF           (A_SYSTEM + 0x03c)
+#define   A_SCICKDIVCR      (A_SYSTEM + 0x054)
+#define   A_SCICKCR         (A_SYSTEM + 0x055)
+#define   A_GPTCKDIVCR      (A_SYSTEM + 0x05c)
+#define   A_GPTCKCR         (A_SYSTEM + 0x05d)
 #define   A_PLL2CR          (A_SYSTEM + 0x04a)
 #define   A_PLLCCR2         (A_SYSTEM + 0x04c)
 #define   A_PLL2CCR2        (A_SYSTEM + 0x04e)
@@ -142,10 +146,13 @@
 #define NR_SCI              13
 #define SCI_CONSOLE         12
 
+/* EK-RX74M: a 24 MHz crystal and a 32.768 kHz one */
 #define XTAL_HZ             24000000
-#define HOCO_HZ             20000000
+/* The HOCO frequency of blank option setting memory (OFS1.HOCOFRQ0 = 111b) */
+#define HOCO_HZ             48000000
 #define MOCO_HZ             8000000
 #define LOCO_HZ             32768
+#define SOSC_HZ             32768
 
 #define TYPE_RX74M_MACHINE MACHINE_TYPE_NAME("rx74m")
 OBJECT_DECLARE_SIMPLE_TYPE(RX74MMachineState, RX74M_MACHINE)
@@ -375,22 +382,45 @@ static uint32_t pll_hz(RX74MMachineState *s, uint32_t ccr_off,
     return odiv == 9 ? hz * 2 / 3 : hz / (odiv + 1);
 }
 
-static uint32_t system_clock_hz(RX74MMachineState *s)
+/* The clock sources, numbered as in SCKSCR.CKSEL and xxCKCR.xxCKSEL */
+static uint32_t clock_source_hz(RX74MMachineState *s, int source)
 {
-    switch (s->periph_regs[A_SCKSCR] & 7) {
+    switch (source) {
     case 0:
         return HOCO_HZ;
     case 1:
         return MOCO_HZ;
+    case 2:
+        return LOCO_HZ;
     case 3:
         return XTAL_HZ;
+    case 4:
+        return SOSC_HZ;
     case 5:
         return pll_hz(s, A_PLLCCR, A_PLLCCR2, 0);
     case 6:
         return pll_hz(s, A_PLL2CCR, A_PLL2CCR2, 0);
+    case 7:
+    case 8:
+        return pll_hz(s, A_PLLCCR, A_PLLCCR2, source - 6);
+    case 9:
+    case 10:
+        return pll_hz(s, A_PLL2CCR, A_PLL2CCR2, source - 8);
     default:
-        return LOCO_HZ;
+        return 0;
     }
+}
+
+/* A peripheral clock with its own xxCKCR and xxCKDIVCR */
+static uint32_t periph_clock_hz(RX74MMachineState *s, uint32_t ckcr_off,
+                                uint32_t ckdivcr_off)
+{
+    static const uint8_t divider[16] = {
+        1, 2, 4, 6, 8, 3, 5, 10, 16, 32, 1, 1, 1, 1, 1, 1,
+    };
+
+    return clock_source_hz(s, s->periph_regs[ckcr_off] & 0xf) /
+           divider[s->periph_regs[ckdivcr_off] & 0xf];
 }
 
 static void rx74m_update_clocks(RX74MMachineState *s)
@@ -398,16 +428,19 @@ static void rx74m_update_clocks(RX74MMachineState *s)
     static const uint8_t divider[16] = {
         1, 2, 4, 8, 16, 32, 64, 128, 3, 6, 12, 24, 1, 1, 1, 1,
     };
-    uint32_t hz = system_clock_hz(s);
+    uint32_t hz = clock_source_hz(s, s->periph_regs[A_SCKSCR] & 7);
     uint32_t sckdivcr = reg32(s, A_SCKDIVCR);
+    uint32_t sci_hz = periph_clock_hz(s, A_SCICKCR, A_SCICKDIVCR);
+    /* GTCLKCR.BPEN: GPT counts on PCLKD (1) or GPTCLK (0). */
+    uint32_t gpt_hz = reg32(s, A_GPT_GTCLK) & 1 ?
+                      hz / divider[extract32(sckdivcr, 0, 4)] :
+                      periph_clock_hz(s, A_GPTCKCR, A_GPTCKDIVCR);
 
-    /*
-     * GPT counts on PCLKD.
-     * shortcut: GPTCLK is not modelled, add GTCLKCR.BPEN when it is used.
-     */
     rx74m_timer_set_clocks(&s->timer,
-                           hz / divider[extract32(sckdivcr, 8, 4)],
-                           hz / divider[extract32(sckdivcr, 0, 4)]);
+                           hz / divider[extract32(sckdivcr, 8, 4)], gpt_hz);
+    for (int ch = 0; ch < NR_SCI; ch++) {
+        s->sci[ch].clk_hz = sci_hz;
+    }
 }
 
 /* Security attributes */
@@ -604,7 +637,8 @@ static MemTxResult storage_write(void *opaque, hwaddr off, uint64_t val,
         qemu_log_mask(LOG_UNIMP, "rx74m: write 0x%08x to 0x%08x (storage)\n",
                       (uint32_t)val, (uint32_t)(PERIPH_BASE + off));
         stn_le_p(reg, size, val);
-        if (off >= A_SYSTEM && off < A_SYSTEM + 0x100) {
+        if ((off >= A_SYSTEM && off < A_SYSTEM + 0x100) ||
+            off == A_GPT_GTCLK) {
             rx74m_update_clocks(s);
         }
         return MEMTX_OK;
@@ -868,6 +902,8 @@ static void rx74m_machine_reset(MachineState *machine, ResetType type)
     memset(r, 0, PERIPH_SIZE);
     memset(s->cpu_regs, 0, sizeof(s->cpu_regs));
     r[A_SCKSCR] = 1;                    /* MOCO */
+    r[A_SCICKCR] = 1;
+    r[A_GPTCKCR] = 1;
     r[A_PLLCR] = r[A_PLL2CR] = 1;       /* stopped */
     r[A_MOSCCR] = 1;
     r[A_PDCTRESWM] = 1;
@@ -971,7 +1007,7 @@ static void rx74m_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
 
-    mc->desc = "Renesas RX74M (RXv3E with Protect Zone)";
+    mc->desc = "Renesas EK-RX74M (RXv3E with Protect Zone)";
     mc->init = rx74m_machine_init;
     mc->reset = rx74m_machine_reset;
     mc->default_cpu_type = TYPE_RX74M_CPU;

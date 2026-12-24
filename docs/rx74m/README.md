@@ -40,6 +40,15 @@ build\qemu-system-rx.exe -M rx74m -icount shift=1 -display none -serial stdio -k
 | `-serial stdio` | 1つ目の `-serial` は RSCI12。2つ目からは RSCI0、RSCI1、… の順 |
 | `-M rx74m,cms=16,dms=12` | Secure 領域のサイズ。コード MRAM は 32 KB 単位、データ MRAM は 2 KB 単位 |
 
+### `-icount` の使い分け
+
+`tick=` のような仮想時間の値は、どちらの設定でも実機のタイマ周期どおりに進みます。違うのは CPU の速さです。
+
+| 設定 | 用途 | 注意 |
+|---|---|---|
+| `-icount shift=1` | 値を実機に近づける(標準) | FreeRTOS のアイドルループのように CPU が休まないプログラムは、実時間の約 1/6 の速さで画面に出る |
+| `-icount shift=4,align=on` | 画面の流れる速さを実機に合わせる | CPU が 1/8 の速さになる。`R_BSP_SoftwareDelay()` の待ち時間や処理時間は実機より長くなる |
+
 SCI の出力を Tera Term などの端末ソフトで見るときは、`-serial stdio` の代わりに
 `-serial tcp:127.0.0.1:5555,server=on,wait=on` を指定し、TCP/IP で `127.0.0.1` のポート 5555 に接続します(Telnet ではなく「その他」)。
 接続するまでファームウェアは始まりません。

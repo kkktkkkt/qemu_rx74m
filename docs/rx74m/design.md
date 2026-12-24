@@ -18,8 +18,8 @@ RX FSP でビルドした Protect Zone の Hypervisor(Root)、Secure、Non-secur
 | セキュリティ | SAU、メモリの Secure/Non-secure 境界、モデル化した周辺の PSAR 判定、バスエラー記録 | MPU、マスタセキュリティ属性(MSAU)、未モデル周辺の PSAR 判定 |
 | 割り込み | ICUM(IR/IER/IPR、高速割り込み、選択型、グループ、NMI、属性による宛先決定) | DTC/DMAC 起動、IRQ/NMI 端子 |
 | タイマ | CMT0-3、CMTW0/1、GPT0-15(カウントとオーバフロー/アンダフロー)、WDT、IWDT | GPT の PWM・キャプチャ・コンペアマッチ、CMTW のインプットキャプチャ、OFS によるオートスタート |
-| クロック | SCKDIVCR/SCKSCR/PLL からの PCLKB・PCLKD 計算、発振安定フラグ | GPTCLK、スリープ中の停止 |
-| その他 | RSCI(調歩同期 UART)、リセット要因 | 上記以外の周辺(レジスタは読み書きできる記憶域) |
+| クロック | SCKDIVCR/SCKSCR/PLL からの PCLKB・PCLKD、SCICLK、GPTCLK の計算、発振安定フラグ | スリープ中の停止 |
+| その他 | RSCI(調歩同期 UART。送信はビットレートどおりの時間がかかる)、リセット要因 | 上記以外の周辺(レジスタは読み書きできる記憶域) |
 
 ## 2. 構成
 
@@ -124,7 +124,20 @@ AAS.NS の変更時に TLB を消します。
 周期に誤差がたまりません。ダウンカウントと三角波は、内部の位相を表示値へ変換する違いだけです。
 
 クロックは SCKSCR、SCKDIVCR、PLLCCR、PLLCCR2 から計算し、書き込みのたびにタイマへ反映します。
-XTAL は 24 MHz です。HOCO は 20 MHz と仮定しています。
+
+| クロック源 | 周波数 | 根拠 |
+|---|---|---|
+| メインクロック(XTAL) | 24 MHz | EK-RX74M v1 回路図 |
+| サブクロック | 32.768 kHz | EK-RX74M v1 回路図 |
+| HOCO | 48 MHz | OFS1.HOCOFRQ0 が未書き込み(111b)のときの値。FSP の設定も同じ |
+| MOCO | 8 MHz | HW 9章 |
+
+EK-RX74M 用の FSP 設定では、CPUCLK 600 MHz、PCLKB 75 MHz、PCLKD 150 MHz、SCICLK 120 MHz になります。
+GPT は GTCLKCR.BPEN が 1 なら PCLKD、0 なら GPTCLK(初期値は MOCO)で数えます。
+BPEN を設定し忘れたときの遅さも再現します。
+
+RSCI の送信は、SCICLK と SCR2 から求めた1文字分の時間だけ TDRE と TEND を 0 にします。
+`-serial` の1本目は RSCI12 で、ボードでは USB シリアル変換(FT234XD)につながる P114/P115 です。
 
 WDT/IWDT はウィンドウ、アンダフロー、リフレッシュエラーを判定し、RCR に従って NMI/割り込みかリセットを出します。
 リセット要因は RSTSR1 に残ります。
