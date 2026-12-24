@@ -50,6 +50,7 @@ enum {
     R_GTCNT = 0x48 / 4, R_GTPR = 0x64 / 4, R_GTPBR = 0x68 / 4,
 };
 #define GTCR_CST        BIT(0)
+#define GTBER_BD1       BIT(1)          /* disables the GTPR buffer */
 #define GTST_TCFPO      BIT(6)
 #define GTST_TCFPU      BIT(7)
 #define GTST_TUCF       BIT(15)
@@ -91,6 +92,17 @@ static uint32_t wdt_top(RX74MTimerState *s, int ch)
     return top[ch][s->wdt[ch].cr & 3];
 }
 
+/* CMWCR.CMS: 16 or 32 bits of the counter and the compare registers count. */
+static int cmtw_bits(uint32_t *r)
+{
+    return r[R_CMWCR] & CMWCR_CMS ? 16 : 32;
+}
+
+static uint64_t cmtw_compare(uint32_t *r, int reg)
+{
+    return extract32(r[reg], 0, cmtw_bits(r));
+}
+
 /* The number of phases, and where a counter beyond them wraps around */
 static uint64_t counter_period(RX74MCounter *c, uint64_t *modulus)
 {
@@ -104,17 +116,15 @@ static uint64_t counter_period(RX74MCounter *c, uint64_t *modulus)
         return s->cmcor[c->ch] + 1;
     case RX74M_TIMER_MMIO_CMTW:
         r = s->cmtw[c->ch];
-        if (r[R_CMWCR] & CMWCR_CMS) {
-            *modulus = 1 << 16;
-        }
+        *modulus = 1ULL << cmtw_bits(r);
         switch (extract32(r[R_CMWCR], 13, 3)) {
         case 0:
-            return r[R_CMWIOR] & CMWIOR_CMWE ? (uint64_t)r[R_CMWCOR] + 1
+            return r[R_CMWIOR] & CMWIOR_CMWE ? cmtw_compare(r, R_CMWCOR) + 1
                                              : *modulus;
         case 6:
-            return (uint64_t)r[R_CMWOCR0] + 1;
+            return cmtw_compare(r, R_CMWOCR0) + 1;
         case 7:
-            return (uint64_t)r[R_CMWOCR1] + 1;
+            return cmtw_compare(r, R_CMWOCR1) + 1;
         default:
             return *modulus;
         }
@@ -145,6 +155,7 @@ static uint64_t counter_phase_at(RX74MCounter *c, uint64_t tick)
 {
     uint64_t modulus, period = counter_period(c, &modulus);
 
+    tick -= c->start_tick;
     if (c->start_phase < period) {
         return (c->start_phase + tick) % period;
     }
@@ -203,9 +214,9 @@ static int counter_events(RX74MCounter *c, uint64_t phase[3])
         return s->cmcr[c->ch] & CMCR_CMIE ? 1 : 0;
     case RX74M_TIMER_MMIO_CMTW:
         r = s->cmtw[c->ch];
-        phase[0] = r[R_CMWCOR];
-        phase[1] = r[R_CMWOCR0];
-        phase[2] = r[R_CMWOCR1];
+        phase[0] = cmtw_compare(r, R_CMWCOR);
+        phase[1] = cmtw_compare(r, R_CMWOCR0);
+        phase[2] = cmtw_compare(r, R_CMWOCR1);
         if ((r[R_CMWCR] & CMWCR_CMWIE) && (r[R_CMWIOR] & CMWIOR_CMWE)) {
             mask |= 1;
         }
@@ -261,11 +272,30 @@ static void counter_schedule(RX74MCounter *c, uint64_t tick)
     timer_mod(c->timer, counter_tick_ns(c, c->next_tick));
 }
 
-/* Stop at the current phase, before a register changes the counting. */
+static void counter_expired(void *opaque);
+
+/*
+ * Stop at the current phase, before a register changes the counting. If the
+ * counter goes on with the same clock, it keeps the time within a tick.
+ */
 static void counter_pause(RX74MCounter *c)
 {
-    c->start_phase = counter_phase(c);
-    c->run = false;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    /* Without -icount an event may be late: do not lose it. */
+    while (c->run && timer_pending(c->timer) &&
+           timer_expired(c->timer, now)) {
+        timer_del(c->timer);
+        counter_expired(c);
+    }
+    c->resume = c->run;
+    if (c->run) {
+        uint64_t tick = counter_ticks(c, now);
+
+        c->start_phase = counter_phase_at(c, tick);
+        c->start_tick = tick;
+        c->run = false;
+    }
     timer_del(c->timer);
 }
 
@@ -275,10 +305,13 @@ static void counter_start(RX74MCounter *c, uint32_t hz, uint32_t div)
         return;
     }
     c->run = true;
-    c->hz = hz;
-    c->div = div;
-    c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    counter_schedule(c, 0);
+    if (!c->resume || c->hz != hz || c->div != div) {
+        c->hz = hz;
+        c->div = div;
+        c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        c->start_tick = 0;
+    }
+    counter_schedule(c, c->start_tick);
 }
 
 /* Set the counter running or not, as the registers say. */
@@ -321,6 +354,17 @@ static void wdt_expire(RX74MTimerState *s, int ch, uint16_t flag)
                                                  : RX74M_TIMER_WDT_IRQ) + ch]);
 }
 
+/* Buffered period: GTPBR goes to GTPR. Returns true if this changes it. */
+static bool gpt_load_period(uint32_t *r)
+{
+    if ((r[R_GTBER] & GTBER_BD1) || !extract32(r[R_GTBER], 20, 2) ||
+        r[R_GTPR] == r[R_GTPBR]) {
+        return false;
+    }
+    r[R_GTPR] = r[R_GTPBR];
+    return true;
+}
+
 /* Returns true if the event changed the counting. */
 static bool counter_event(RX74MCounter *c, int n)
 {
@@ -352,12 +396,7 @@ static bool counter_event(RX74MCounter *c, int n)
          * GTBER.PR: GTPR is loaded from GTPBR at the end of a cycle.
          * shortcut: GTPDBR (double buffer) is not used as a second stage.
          */
-        if (n == 0 && extract32(r[R_GTBER], 20, 2) &&
-            r[R_GTPR] != r[R_GTPBR]) {
-            r[R_GTPR] = r[R_GTPBR];
-            return true;
-        }
-        return false;
+        return n == 0 && gpt_load_period(r);
     default:
         wdt_expire(s, c->ch, WDTSR_UNDFF);
         return false;
@@ -369,7 +408,6 @@ static void counter_expired(void *opaque)
     RX74MCounter *c = opaque;
     uint64_t tick = c->next_tick;
     uint64_t last = counter_phase_at(c, tick - 1);
-    int64_t event_ns = counter_tick_ns(c, tick);
     bool restart = false;
     uint64_t ev[3];
     int mask = counter_events(c, ev);
@@ -384,8 +422,7 @@ static void counter_expired(void *opaque)
     }
     if (restart) {
         c->start_phase = 0;
-        c->start_ns = event_ns;
-        tick = 0;
+        c->start_tick = tick;
     }
     counter_schedule(c, tick);
 }
@@ -505,8 +542,7 @@ static void cmtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     val = deposit32(reg == R_CMWCNT ? c->start_phase : s->cmtw[ch][reg],
                     (addr & 3) * 8, size * 8, val);
     if (reg == R_CMWCNT) {
-        c->start_phase = s->cmtw[ch][R_CMWCR] & CMWCR_CMS ? (uint16_t)val
-                                                          : val;
+        c->start_phase = extract32(val, 0, cmtw_bits(s->cmtw[ch]));
     } else {
         s->cmtw[ch][reg] = val;
     }
@@ -577,6 +613,9 @@ static void gpt_control(RX74MTimerState *s, int reg, uint32_t channels)
         if (reg == R_GTCLR) {
             /* A down counter is cleared to GTPR. */
             c->start_phase = 0;
+            if ((r[R_GTCR] & GTCR_CST) && !gpt_is_triangle(r)) {
+                gpt_load_period(r);
+            }
         } else {
             r[R_GTCR] = deposit32(r[R_GTCR], 0, 1, reg == R_GTSTR);
         }
@@ -669,6 +708,10 @@ static void wdt_refresh(RX74MTimerState *s, int ch)
     int start = extract32(s->wdt[ch].cr, 12, 2) + 1;
     uint32_t div;
 
+    if (start <= end) {
+        end = 0;
+    }
+
     if (s->wdt[ch].started &&
         (cnt >= top * start / 4 || cnt < top * end / 4)) {
         wdt_expire(s, ch, WDTSR_REFEF);
@@ -702,7 +745,7 @@ static uint64_t wdt_do_read(RX74MTimerState *s, int ch, hwaddr addr)
 
     switch (addr) {
     case 0x0:
-        return s->wdt[ch].rr;
+        return 0xff;
     case 0x2:
         return s->wdt[ch].cr;
     case 0x4:
@@ -794,6 +837,7 @@ static void rx74m_timer_reset_hold(Object *obj, ResetType type)
     for (int i = 0; i < RX74M_NR_COUNTERS; i++) {
         s->counter[i].run = false;
         s->counter[i].start_phase = 0;
+        s->counter[i].resume = false;
         timer_del(s->counter[i].timer);
     }
     memset(s->cmstr, 0, sizeof(s->cmstr));
@@ -802,6 +846,8 @@ static void rx74m_timer_reset_hold(Object *obj, ResetType type)
     memset(s->cmtw, 0, sizeof(s->cmtw));
     for (int i = 0; i < RX74M_NR_CMTW; i++) {
         s->cmtw[i][R_CMWCOR] = UINT32_MAX;
+        s->cmtw[i][R_CMWOCR0] = UINT32_MAX;
+        s->cmtw[i][R_CMWOCR1] = UINT32_MAX;
     }
     memset(s->gpt, 0, sizeof(s->gpt));
     for (int i = 0; i < RX74M_NR_GPT; i++) {

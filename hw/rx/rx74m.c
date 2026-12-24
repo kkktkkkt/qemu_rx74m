@@ -70,6 +70,7 @@
 #define   A_SRAMSABAR1      (A_CPSCU + 0x404)
 #define   A_LRMSABAR0       (A_CPSCU + 0x508)
 #define   A_LRMSABAR1       (A_CPSCU + 0x50c)
+#define   A_BUSSARB         (A_CPSCU + 0x104)
 #define   A_ICUNSACR        (A_CPSCU + 0x604)
 #define   A_PRTZCR          (A_CPSCU + 0x620)
 #define   CPSCU_SIZE        0x1000
@@ -92,12 +93,20 @@
 #define   A_RSTSR1          (A_SYSTEM + 0x0c0)
 #define   A_PLL2CCR         (A_SYSTEM + 0x0c8)
 #define   A_PDCTRESWM       (A_SYSTEM + 0x118)
+#define   A_RSTSAR          (A_SYSTEM + 0x3c4)
 #define   A_PRCR_S          (A_SYSTEM + 0x3fa)
 #define   A_PRCR_NS         (A_SYSTEM + 0x3fe)
+#define   A_RSTSR0          (A_SYSTEM + 0xa40)
+#define   A_RSTSR2          (A_SYSTEM + 0xa44)
+#define   A_SYRSTMSK0       (A_SYSTEM + 0xad0)
+#define   A_BKR             (A_SYSTEM + 0xd00)
+#define   BKR_SIZE          0x80
 #define A_BUS               0x01d000
 #define   A_BUSOAD          (A_BUS + 0x1000)
 #define   A_BUSERR          (A_BUS + 0x1800)
 #define   A_BUSERR_END      (A_BUSERR + 13 * 0x10)
+#define   A_MBWERRSTAT      (A_BUS + 0x1b00)
+#define   A_MBWERRCLR       (A_BUS + 0x1b08)
 #define A_MRAM              0x09c000
 #define   A_MRCFREQ         (A_MRAM + 0x004)
 #define   A_MREFREQ         (A_MRAM + 0x008)
@@ -120,7 +129,9 @@
 #define A_CMT               0x826000
 #define A_CMTW              0x826100
 
-#define PRCR_PRC4           BIT(4)
+/* The option setting memory and the rest of the extra MRAM */
+#define EMRAM_BASE          0x06b00000
+#define EMRAM_SIZE          0x00500000
 
 /* BUSERRb index; every access of the CPU is recorded as an operand access */
 #define BUS_MASTER_CPU0OA   1
@@ -128,6 +139,7 @@
 #define BUSERR_ILERR        BIT(4)
 #define BUSOAD_ILERROAD     BIT(0)
 #define BUSOAD_SLERROAD     BIT(1)
+#define BUSOAD_BWERROAD     BIT(2)
 
 #define RSTSR1_IWDTRF       BIT(0)
 #define RSTSR1_WDT0RF       BIT(1)
@@ -180,6 +192,8 @@ struct RX74MMachineState {
     RenesasSCIBState sci[NR_SCI];
 
     SplitMemory cmram, dmram, sram, lram;
+    MemoryRegion emram;
+    MemoryRegion emram_alias[2];
     AliasView view[2];          /* [0] Secure, [1] Non-secure */
 
     /* The peripherals, addressed by the offset from PERIPH_BASE */
@@ -190,6 +204,7 @@ struct RX74MMachineState {
     uint8_t cpu_regs[CPU_REGS_SIZE];
 
     uint16_t rstsr1;            /* survives a reset */
+    bool booted;                /* the power-on reset is over */
     uint32_t sabar[4];          /* what the memory map shows now */
 
     uint8_t cms;
@@ -206,17 +221,25 @@ static uint16_t reg16(RX74MMachineState *s, uint32_t off)
     return lduw_le_p(&s->periph_regs[off]);
 }
 
+/* cause is the flag in RSTSR1 */
 static void rx74m_reset_request(RX74MMachineState *s, uint16_t cause)
 {
+    /* SYRSTMSK0 has the same bits, but the bus error is b7. */
+    uint8_t mask = cause == RSTSR1_BUSRF ? BIT(7) : cause;
+
+    if (s->periph_regs[A_SYRSTMSK0] & mask) {
+        qemu_log_mask(LOG_GUEST_ERROR, "rx74m: reset masked by SYRSTMSK0\n");
+        return;
+    }
     s->rstsr1 |= cause;
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 }
 
-/* Bus error monitor */
+/* Bus error monitor (manual 16.8) */
 
 static void buserr_update(RX74MMachineState *s)
 {
-    bool level = false;
+    bool level = reg32(s, A_MBWERRSTAT);
 
     for (uint32_t off = A_BUSERR; off < A_BUSERR_END; off += 0x10) {
         level |= s->periph_regs[off] && (s->periph_regs[off + 8] & 1);
@@ -226,12 +249,25 @@ static void buserr_update(RX74MMachineState *s)
                                         RX_ICUM_NMI_BUS), level);
 }
 
-static void buserr_record(RX74MMachineState *s, uint8_t flag)
+static void buserr_record(RX74MMachineState *s, uint8_t flag, bool write)
 {
     uint32_t off = A_BUSERR + BUS_MASTER_CPU0OA * 0x10;
     uint16_t oad = flag == BUSERR_ILERR ? BUSOAD_ILERROAD : BUSOAD_SLERROAD;
 
-    s->periph_regs[off] |= flag;
+    if (write) {
+        /* The CPU does not wait for a write: "bufferable write error" */
+        s->periph_regs[A_MBWERRSTAT] |= 1;
+        if (reg16(s, A_BUSOAD) & BUSOAD_BWERROAD) {
+            rx74m_reset_request(s, RSTSR1_BUSRF);
+        } else {
+            buserr_update(s);
+        }
+        return;
+    }
+    if (!s->periph_regs[off]) {
+        /* Only the first error is recorded until it is cleared. */
+        s->periph_regs[off] = flag;
+    }
     if ((s->periph_regs[off + 8] & 1) && (reg16(s, A_BUSOAD) & oad)) {
         rx74m_reset_request(s, RSTSR1_BUSRF);
         return;
@@ -260,7 +296,8 @@ static void background_error(AliasView *v, hwaddr addr, bool write,
                   write ? "write" : "read", (uint32_t)addr,
                   address_exists(addr) ? "wrong security attribute"
                                        : "illegal address");
-    buserr_record(v->s, address_exists(addr) ? BUSERR_SLERR : BUSERR_ILERR);
+    buserr_record(v->s, address_exists(addr) ? BUSERR_SLERR : BUSERR_ILERR,
+                  write);
 }
 
 static MemTxResult background_read(void *opaque, hwaddr addr, uint64_t *data,
@@ -492,8 +529,36 @@ static bool periph_visible(RX74MMachineState *s, hwaddr off, bool ns)
         sar = A_PSARF, bit = 12;
         break;
     case A_GPT ... A_GPT + RX74M_NR_GPT * 0x100 - 1:
-        sar = A_PSARE, bit = 31 - (off - A_GPT) / 0x100;
+        sar = A_PSARE, bit = 31;        /* all the channels */
         break;
+    case A_BUSOAD ... A_BUSOAD + 7:
+    case A_MBWERRCLR ... A_MBWERRCLR + 3:
+        sar = A_BUSSARB, bit = 0;
+        break;
+    case A_BUSERR ... A_BUSERR_END - 1:
+        if ((off & 0xf) < 4) {
+            return true;                /* BUSERRSTAT */
+        }
+        sar = A_BUSSARB, bit = 0;
+        break;
+    case A_RSTSR0:
+        sar = A_RSTSAR, bit = 0;
+        break;
+    case A_RSTSR1 ... A_RSTSR1 + 1:
+        sar = A_RSTSAR, bit = 1;
+        break;
+    case A_RSTSR2:
+        sar = A_RSTSAR, bit = 2;
+        break;
+    case A_SWRR ... A_SWRR + 1:
+        sar = A_RSTSAR, bit = 5;
+        break;
+    case A_PRCR_S ... A_PRCR_S + 1:
+        return !ns;
+    case A_PRCR_NS ... A_PRCR_NS + 1:
+        return ns;
+    case A_SYRSTMSK0:
+        return !ns;
     case A_GPT_GTCLK ... A_GPT_GTCLK + 3:
         sar = A_PSARE, bit = 15;
         break;
@@ -512,6 +577,62 @@ static bool periph_visible(RX74MMachineState *s, hwaddr off, bool ns)
         return true;
     }
     return extract32(reg32(s, sar), bit, 1) == ns;
+}
+
+/*
+ * The bit of PRCR_S or PRCR_NS which has to be 1 to write this register,
+ * or -1. Manual table 13.1
+ */
+static int protect_bit(hwaddr off)
+{
+    switch (off) {
+    case A_CPSCU ... A_CPSCU + CPSCU_SIZE - 1:
+    case A_PSCU ... A_CMSAMON - 1:
+    case A_DLMMON + 4 ... A_PSCU + PSCU_SIZE - 1:
+    case A_SYSTEM + 0x3b0 ... A_SYSTEM + 0x3eb:
+        return 4;
+    case A_SYSTEM ... A_SYSTEM + 0x3af:
+    case A_SYSTEM + 0x3ec ... A_SYSTEM + 0xfff:
+        break;
+    default:
+        return -1;
+    }
+    switch (off - A_SYSTEM) {
+    case 0x020 ... 0x026:       /* SCKDIVCR, SCKDIVCR2, SCKSCR */
+    case 0x02a:                 /* PLLCR */
+    case 0x030 ... 0x03a:       /* BCKCR to FLLCR2 */
+    case 0x03e ... 0x041:       /* CKOCR, OSTDCR, OSTDSR */
+    case 0x04a ... 0x062:       /* PLL2CR to HOCOUTCR */
+    case 0x06c ... 0x084:       /* USBCKDIVCR to MOCOSCR */
+    case 0x0a2:                 /* MOSCWTCR */
+    case 0x0ac ... 0x0af:       /* PLLCCR */
+    case 0x0c8 ... 0x0cb:       /* PLL2CCR */
+    case 0x0d4 ... 0x0df:       /* BCKADIVCR to DSMIFCKCR */
+    case 0x400 ... 0x402:       /* LOCOCR, LOCOUTCR */
+    case 0xa50:                 /* MOMCR */
+    case 0xc00 ... 0xc05:       /* SOSCCR to SOSTDSR */
+        return 0;
+    case 0x006 ... 0x007:       /* SYSCR0 */
+    case 0x00c ... 0x014:       /* SBYCR, VSCR */
+    case 0x0b0 ... 0x0b1:       /* SWRR */
+    case 0x104 ... 0x143:       /* PGSCR to PDRAMSCR2 */
+    case 0x214 ... 0x21b:       /* PSSTCRn */
+    case 0xa00 ... 0xa34:       /* DPSBYCR to DPSIEGR3 */
+    case 0xa88 ... 0xab8:       /* VBATTCR1 to DCCR */
+    case 0xaf4:                 /* LDOECR */
+    case 0xb04 ... 0xb0c:       /* PLL1LDOCR to HOCOLDOCR */
+    case 0xb40 ... 0xb50:       /* DPSIER4 to DPSIEGR4 */
+    case 0xc40 ... 0xd7f:       /* battery backup */
+        return 1;
+    case 0x0e0 ... 0x0e3:       /* PVD1CR1 to PVD2SR */
+    case 0xa58 ... 0xa84:       /* PVD1CMPCR to VBATTMCR */
+    case 0xb20 ... 0xb34:       /* PVD1FCR to PVDLR */
+        return 3;
+    case 0xad0 ... 0xae0:       /* SYRSTMSK0 to TEMPRLR */
+        return 5;
+    default:
+        return -1;
+    }
 }
 
 /* The registers which are not in another device */
@@ -578,6 +699,21 @@ static MemTxResult storage_write(void *opaque, hwaddr off, uint64_t val,
     RX74MMachineState *s = opaque;
     bool ns = !attrs.secure;
     uint8_t *reg = &s->periph_regs[off];
+    int prc = protect_bit(off);
+
+    /*
+     * PRC4 is only in PRCR_S, and protects registers which Non-secure can
+     * read but not write. This is not a bus error.
+     */
+    if (prc >= 0 &&
+        ((ns && prc == 4) ||
+         !extract32(s->periph_regs[ns ? A_PRCR_NS : A_PRCR_S], prc, 1))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "rx74m: %s write to 0x%08x ignored: "
+                      "protected by PRCR.PRC%d\n",
+                      ns ? "Non-secure" : "Secure",
+                      (uint32_t)(PERIPH_BASE + off), prc);
+        return MEMTX_OK;
+    }
 
     switch (off) {
     case A_PRCR_S:
@@ -596,8 +732,16 @@ static MemTxResult storage_write(void *opaque, hwaddr off, uint64_t val,
         /* The flags are cleared by writing 0. */
         s->rstsr1 &= deposit32(~0u, (off - A_RSTSR1) * 8, size * 8, val);
         return MEMTX_OK;
+    case A_RSTSR2:
+        *reg |= val & 1;        /* CWSF can only be set. */
+        return MEMTX_OK;
     case A_CMSAMON ... A_DLMMON + 3:
+    case A_MBWERRSTAT:
         return MEMTX_OK;        /* read only */
+    case A_MBWERRCLR:
+        s->periph_regs[A_MBWERRSTAT] &= ~val;
+        buserr_update(s);
+        return MEMTX_OK;
     case A_BUSERR ... A_BUSERR_END - 1:
         switch (off & 0xf) {
         case 0x4:               /* BUSERRCLR */
@@ -612,14 +756,6 @@ static MemTxResult storage_write(void *opaque, hwaddr off, uint64_t val,
     case A_CPSCU ... A_CPSCU + CPSCU_SIZE - 1:
     case A_PSCU ... A_CMSAMON - 1:
     case A_DLMMON + 4 ... A_PSCU + PSCU_SIZE - 1:
-        /* Security attributes: Secure only, and protected by PRC4 */
-        if (ns || !(s->periph_regs[A_PRCR_S] & PRCR_PRC4)) {
-            qemu_log_mask(LOG_GUEST_ERROR, "rx74m: write to the security "
-                          "attribute register 0x8%07x ignored (%s)\n",
-                          (uint32_t)(PERIPH_BASE + off),
-                          ns ? "Non-secure" : "PRCR_S.PRC4 = 0");
-            return MEMTX_OK;
-        }
         switch (off) {
         case A_SRAMSABAR0:
         case A_SRAMSABAR1:
@@ -660,6 +796,14 @@ static MemTxResult periph_access(AliasView *v, hwaddr off, uint8_t *buf,
     MemTxAttrs attrs = { .secure = !v->ns };
     MemTxResult ret = MEMTX_ERROR;
 
+    if (off >= 0x100000 && off < 0x400000) {
+        /* Reserved */
+        if (!write) {
+            memset(buf, 0, size);
+        }
+        buserr_record(s, BUSERR_ILERR, write);
+        return ret;
+    }
     if (periph_visible(s, off, v->ns)) {
         ret = address_space_rw(&s->periph_as, off, attrs, buf, size, write);
     }
@@ -671,7 +815,7 @@ static MemTxResult periph_access(AliasView *v, hwaddr off, uint8_t *buf,
                       v->ns ? "Non-secure" : "Secure",
                       write ? "write" : "read",
                       (uint32_t)(PERIPH_BASE + off));
-        buserr_record(s, BUSERR_SLERR);
+        buserr_record(s, BUSERR_SLERR, write);
     }
     return ret;
 }
@@ -715,7 +859,7 @@ static MemTxResult cpu_regs_read(void *opaque, hwaddr off, uint64_t *data,
             return MEMTX_ACCESS_ERROR;
         }
         if (v->ns) {
-            buserr_record(v->s, BUSERR_SLERR);
+            buserr_record(v->s, BUSERR_SLERR, false);
             return MEMTX_ERROR;
         }
         switch (off - A_SAU) {
@@ -749,7 +893,7 @@ static MemTxResult cpu_regs_write(void *opaque, hwaddr off, uint64_t val,
             return MEMTX_ACCESS_ERROR;
         }
         if (v->ns) {
-            buserr_record(v->s, BUSERR_SLERR);
+            buserr_record(v->s, BUSERR_SLERR, true);
             return MEMTX_ERROR;
         }
         switch (off - A_SAU) {
@@ -898,14 +1042,27 @@ static void rx74m_machine_reset(MachineState *machine, ResetType type)
 {
     RX74MMachineState *s = RX74M_MACHINE(machine);
     uint8_t *r = s->periph_regs;
+    uint8_t rstsr0 = r[A_RSTSR0], rstsr2 = r[A_RSTSR2];
+    uint8_t bkr[BKR_SIZE];
 
+    /* What only a power-on reset initializes (manual tables 6.3 to 6.6) */
+    memcpy(bkr, &r[A_BKR], BKR_SIZE);
     memset(r, 0, PERIPH_SIZE);
+    memcpy(&r[A_BKR], bkr, BKR_SIZE);
+    r[A_RSTSR2] = rstsr2;
+    r[A_RSTSR0] = s->booted ? rstsr0 : 1;       /* PORF */
+    s->booted = true;
+    memset(memory_region_get_ram_ptr(&s->emram), 0xff, EMRAM_SIZE);
     memset(s->cpu_regs, 0, sizeof(s->cpu_regs));
     r[A_SCKSCR] = 1;                    /* MOCO */
     r[A_SCICKCR] = 1;
     r[A_GPTCKCR] = 1;
     r[A_PLLCR] = r[A_PLL2CR] = 1;       /* stopped */
     r[A_MOSCCR] = 1;
+    stl_le_p(&r[A_PLLCCR], 0x2700);
+    stl_le_p(&r[A_PLL2CCR], 0x2700);
+    stw_le_p(&r[A_PLLCCR2], 0x0555);
+    stw_le_p(&r[A_PLL2CCR2], 0x0555);
     r[A_PDCTRESWM] = 1;
     memset(&r[A_MSTP], 0xff, 5 * 4);    /* MSTPCRA to MSTPCRE */
     stl_le_p(&r[A_SRAMSABAR0], 0x001fe000);
@@ -950,6 +1107,8 @@ static void rx74m_machine_init(MachineState *machine)
     split_map(&s->dmram, 0, false, DMRAM_BASE, 0, dmram_s);
     split_map(&s->dmram, 0, true, DMRAM_BASE, dmram_s, DMRAM_SIZE);
 
+    memory_region_init_rom(&s->emram, NULL, "rx74m.extra-mram", EMRAM_SIZE,
+                           &error_fatal);
     s->periph_regs = g_malloc0(PERIPH_SIZE);
     memory_region_init(&s->periph_bus, OBJECT(s), "rx74m.periph-bus",
                        PERIPH_SIZE);
@@ -968,6 +1127,11 @@ static void rx74m_machine_init(MachineState *machine)
                               "rx74m.unmapped", 2 * GiB);
         memory_region_add_subregion_overlap(sysmem, alias, &v->background,
                                             -1);
+        memory_region_init_alias(&s->emram_alias[ns], OBJECT(s),
+                                 "rx74m.extra-mram-alias", &s->emram, 0,
+                                 EMRAM_SIZE);
+        memory_region_add_subregion(sysmem, alias + EMRAM_BASE,
+                                    &s->emram_alias[ns]);
         memory_region_init_io(&v->cpu_regs, OBJECT(s), &cpu_regs_ops, v,
                               "rx74m.cpu-registers", CPU_REGS_SIZE);
         memory_region_add_subregion(sysmem, alias + CPU_REGS_BASE,

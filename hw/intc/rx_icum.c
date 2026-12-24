@@ -44,6 +44,8 @@
 #define VEC_BUSERR  16
 #define VEC_SWINT2  26
 #define VEC_SWINT   27
+#define VEC_IWUNI   95
+#define VEC_WUNI    96
 #define VEC_SELECT  128         /* first software selectable vector */
 
 /* Vector of a group: [0] Secure, [1] Non-secure */
@@ -95,7 +97,8 @@ void rx_icum_update(RXICUMState *s)
     int best = 0, best_ipr = 0;
     bool fir = false;
 
-    s->ir[VEC_BUSERR] = s->buserr;
+    /* With NMIER.BUSEN = 1 the bus error is only an NMI. */
+    s->ir[VEC_BUSERR] = s->buserr && !(s->nmier & BIT(RX_ICUM_NMI_BUS));
     for (int grp = 0; grp < RX_ICUM_NR_GROUPS; grp++) {
         for (int ns = 0; ns < 2; ns++) {
             s->ir[group_vec[grp][ns]] =
@@ -135,7 +138,9 @@ static void rx_icum_set_irq(void *opaque, int vec, int level)
     if (vec == VEC_BUSERR) {
         s->buserr = level;
         rx_icum_update(s);
-    } else if (level) {
+    } else if (level &&
+               !(vec == VEC_IWUNI && (s->nmier & BIT(RX_ICUM_NMI_IWDT))) &&
+               !(vec == VEC_WUNI && (s->nmier & BIT(RX_ICUM_NMI_WDT)))) {
         rx_icum_pend(s, vec);
     }
 }
@@ -219,7 +224,10 @@ static bool group_decode(hwaddr addr, int *grp, bool *enable, bool *reg_ns)
     return false;
 }
 
-/* May this transaction access the byte register at addr? */
+/*
+ * May this transaction access the byte register at addr? IER is different:
+ * its bits have separate attributes, and a mismatch is not an error.
+ */
 static bool byte_visible(RXICUMState *s, hwaddr addr, bool ns)
 {
     switch (addr) {
@@ -255,9 +263,6 @@ static uint8_t ier_mask(RXICUMState *s, hwaddr addr, bool ns)
 
 static uint8_t rx_icum_read_byte(RXICUMState *s, hwaddr addr, bool ns)
 {
-    if (!byte_visible(s, addr, ns)) {
-        return 0;
-    }
     switch (addr) {
     case A_IR ... A_IR + 0xff:
         return s->ir[addr];
@@ -280,11 +285,6 @@ static void rx_icum_write_byte(RXICUMState *s, hwaddr addr, uint8_t val,
 {
     uint8_t mask;
 
-    if (!byte_visible(s, addr, ns)) {
-        qemu_log_mask(LOG_GUEST_ERROR, "rx_icum: %s write to 0x%03x ignored\n",
-                      ns ? "Non-secure" : "Secure", (unsigned)addr);
-        return;
-    }
     switch (addr) {
     case A_IR ... A_IR + 0xff:
         if (!vec_is_level(addr) && !(val & 1)) {
@@ -323,7 +323,7 @@ static void rx_icum_write_byte(RXICUMState *s, hwaddr addr, uint8_t val,
     }
 }
 
-/* Registers which only exist in one of the two aliases */
+/* Otherwise the access is ignored, and is a bus error. */
 static bool access_ok(RXICUMState *s, hwaddr addr, bool ns)
 {
     int grp;
@@ -342,7 +342,7 @@ static bool access_ok(RXICUMState *s, hwaddr addr, bool ns)
     case A_PIR ... A_PIR + RX_ICUM_NR_EVENTS / 8 - 1:
         return !ns || s->nsace;
     default:
-        return true;
+        return byte_visible(s, addr, ns);
     }
 }
 
@@ -360,7 +360,8 @@ static MemTxResult rx_icum_read(void *opaque, hwaddr addr, uint64_t *data,
         return MEMTX_ERROR;
     }
     if (group_decode(addr, &grp, &enable, &reg_ns)) {
-        val = enable ? s->genable[grp][ns] : group_flags(s, grp, ns);
+        val = s->genable[grp][ns] &
+              (enable ? UINT32_MAX : group_flags(s, grp, ns));
     } else if ((addr & ~3) == A_NMISR) {
         val = s->nmisr;
     } else if ((addr & ~3) == A_NMIER) {

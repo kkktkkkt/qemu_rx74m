@@ -51,7 +51,9 @@ typedef struct RX74MCounter {
     uint32_t hz;                /* clock before the prescaler */
     uint32_t div;               /* prescaler */
     int64_t start_ns;           /* the time of tick 0 */
-    uint64_t start_phase;       /* the phase at tick 0 */
+    uint64_t start_tick;        /* the last tick a register was changed */
+    uint64_t start_phase;       /* the phase at start_tick */
+    bool resume;                /* paused while running: ticks go on */
     uint64_t next_tick;         /* the tick the timer is set to */
 } RX74MCounter;
 

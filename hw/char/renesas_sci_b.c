@@ -24,7 +24,8 @@
 
 enum {
     R_RDR = 0x00 / 4, R_TDR = 0x04 / 4, R_SCR0 = 0x08 / 4,
-    R_SCR1 = 0x0c / 4, R_SCR2 = 0x10 / 4, R_SCR3 = 0x14 / 4, R_SISSR = 0x1c / 4, R_FCR = 0x24 / 4,
+    R_SCR1 = 0x0c / 4, R_SCR2 = 0x10 / 4, R_SCR3 = 0x14 / 4,
+    R_SISSR = 0x1c / 4, R_FCR = 0x24 / 4,
     R_SSR = 0x48 / 4, R_RFSR = 0x50 / 4,
     R_TFSR = 0x54 / 4, R_MMSR = 0x58 / 4, R_XSR0 = 0x5c / 4,
     R_XSR1 = 0x60 / 4,
@@ -118,10 +119,33 @@ static void sci_b_tx_abort(RenesasSCIBState *s)
     s->tx_count = 0;
 }
 
+/* The number of characters which sets RDRF and requests RXI */
+static unsigned sci_b_rx_trigger(RenesasSCIBState *s)
+{
+    if (!sci_b_has_fifo(s)) {
+        return 1;
+    }
+    return MAX(1, MIN(extract32(s->regs[R_FCR], 16, 5), RENESAS_SCI_B_FIFO));
+}
+
 static void sci_b_rxi(RenesasSCIBState *s)
 {
-    if (s->rx_count && (s->regs[R_SCR0] & SCR0_RIE)) {
+    if (s->regs[R_SCR0] & SCR0_RIE) {
         qemu_irq_pulse(s->irq[RENESAS_SCI_B_RXI]);
+    }
+}
+
+/*
+ * Nothing came for 15 bits, and there is less than the trigger in the FIFO.
+ * shortcut: DR always requests RXI; FCR.DRES = 1 (ERI) is not modelled.
+ */
+static void sci_b_rx_idle(void *opaque)
+{
+    RenesasSCIBState *s = opaque;
+
+    if (s->rx_count && s->rx_count < sci_b_rx_trigger(s)) {
+        s->rx_ready = true;
+        sci_b_rxi(s);
     }
 }
 
@@ -138,9 +162,22 @@ static void sci_b_receive(void *opaque, const uint8_t *buf, int size)
 {
     RenesasSCIBState *s = opaque;
 
+    unsigned trigger = sci_b_rx_trigger(s);
+    bool below = s->rx_count < trigger;
+
     memcpy(&s->rx[s->rx_count], buf, size);
     s->rx_count += size;
-    sci_b_rxi(s);
+    s->rx_ready = false;
+    if (s->rx_count < trigger) {
+        /* 15 bits are 1.5 characters of 10 bits. */
+        timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                               sci_b_char_ns(s) * 3 / 2);
+    } else {
+        timer_del(s->rx_timer);
+        if (below) {
+            sci_b_rxi(s);
+        }
+    }
 }
 
 static uint64_t sci_b_read(void *opaque, hwaddr addr, unsigned size)
@@ -155,12 +192,18 @@ static uint64_t sci_b_read(void *opaque, hwaddr addr, unsigned size)
         if (s->rx_count && !(addr & 3)) {
             s->rx_count--;
             memmove(&s->rx[0], &s->rx[1], s->rx_count);
-            sci_b_rxi(s);
+            if (!s->rx_count) {
+                s->rx_ready = false;
+                timer_del(s->rx_timer);
+            }
             qemu_chr_fe_accept_input(&s->chr);
         }
         break;
     case R_SSR:
-        val = SSR_RXDMON | (s->rx_count ? SSR_RDRF : 0);
+        val = SSR_RXDMON;
+        if (s->rx_count >= sci_b_rx_trigger(s)) {
+            val |= SSR_RDRF;
+        }
         if (!s->tx_busy) {
             val |= SSR_TEND;
         }
@@ -173,11 +216,11 @@ static uint64_t sci_b_read(void *opaque, hwaddr addr, unsigned size)
         val = s->tx_count;
         break;
     case R_SISSR:
-        /* IREF follows RE. */
-        val = s->regs[R_SCR0] & SCR0_RE;
+        /* IREF and ITEF follow RE and TE. */
+        val = s->regs[R_SCR0] & (SCR0_RE | SCR0_TE);
         break;
     case R_RFSR:
-        val = s->rx_count << 8 | (s->rx_count != 0);
+        val = s->rx_count << 8 | s->rx_ready;
         break;
     default:
         val = s->regs[addr / 4];
@@ -220,9 +263,12 @@ static void sci_b_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         if (!(new & SCR0_TE)) {
             sci_b_tx_abort(s);
         }
-        /* TXI is requested when TE and TIE become 1 together. */
-        if ((new & SCR0_TE) && (new & SCR0_TIE) &&
-            (!(old & SCR0_TE) || !(old & SCR0_TIE))) {
+        /*
+         * TXI is requested when TE and TIE become 1 together, or without
+         * the FIFO also when TIE is 1 before TE; but not by TIE after TE.
+         */
+        if ((new & SCR0_TE) && (new & SCR0_TIE) && !(old & SCR0_TE) &&
+            !(sci_b_has_fifo(s) && (old & SCR0_TIE))) {
             qemu_irq_pulse(s->irq[RENESAS_SCI_B_TXI]);
         }
         sci_b_update_tei(s);
@@ -231,6 +277,8 @@ static void sci_b_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     case R_FCR:
         if (new & FCR_RFRST) {
             s->rx_count = 0;
+            s->rx_ready = false;
+            timer_del(s->rx_timer);
         }
         if (new & FCR_TFRST) {
             s->tx_count = 0;
@@ -256,7 +304,11 @@ static void sci_b_reset_hold(Object *obj, ResetType type)
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R_SCR2] = 0x0000ff04;
     s->regs[R_SCR3] = 0x00001203;
+    s->regs[R_TDR] = 0xffffffff;
+    s->regs[R_FCR] = 0x1f1f0000;
     s->rx_count = 0;
+    s->rx_ready = false;
+    timer_del(s->rx_timer);
     sci_b_tx_abort(s);
     qemu_set_irq(s->irq[RENESAS_SCI_B_TEI], 0);
 }
@@ -281,11 +333,13 @@ static void sci_b_init(Object *obj)
         sysbus_init_irq(d, &s->irq[i]);
     }
     s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sci_b_tx_done, s);
+    s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sci_b_rx_idle, s);
 }
 
 static void sci_b_finalize(Object *obj)
 {
     timer_free(RENESAS_SCI_B(obj)->tx_timer);
+    timer_free(RENESAS_SCI_B(obj)->rx_timer);
 }
 
 static const Property sci_b_properties[] = {

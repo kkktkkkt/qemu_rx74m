@@ -121,15 +121,10 @@ static void rx_cpu_reset_hold(Object *obj, ResetType type)
     set_float_rounding_mode(float_round_nearest_even, &env->fp_status);
     set_flush_to_zero(1, &env->fp_status);
     set_flush_inputs_to_zero(1, &env->fp_status);
-    /*
-     * TODO: this is not the correct NaN propagation rule for this
-     * architecture. The "RX Family User's Manual: Software" table 1.6
-     * defines the propagation rules as "prefer SNaN over QNaN;
-     * then prefer dest over source", which is float_2nan_prop_s_ab.
-     */
-    set_float_2nan_prop_rule(float_2nan_prop_x87, &env->fp_status);
-    /* Default NaN value: sign bit clear, set frac msb */
-    set_float_default_nan_pattern(0b01000000, &env->fp_status);
+    /* SNaN goes before QNaN, then the first operand before the second. */
+    set_float_2nan_prop_rule(float_2nan_prop_s_ab, &env->fp_status);
+    /* Default NaN value: sign bit clear, all the other bits set */
+    set_float_default_nan_pattern(0b01111111, &env->fp_status);
     /*
      * TODO: "RX Family RXv1 Instruction Set Architecture" is not 100% clear
      * on whether flush-to-zero should happen before or after rounding, but
