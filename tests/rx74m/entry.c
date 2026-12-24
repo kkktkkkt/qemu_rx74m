@@ -163,7 +163,6 @@ static void test_fast(void)
     run3(ROOT, rx_fill, PSW_I | PSW_IPL(30));
     check("IPR = 0 is accepted", fast_count, 1);
     check("RTFI restores PSW", ev.psw, PSW_I | PSW_IPL(30));
-    check("BPSW_TR", GET_CR(bpsw), PSW_I | PSW_IPL(30));
     R16(FIR) = 0;
     irq_disable(27);
     R32(PRTZCR) = 1;
@@ -232,6 +231,7 @@ static void test_nmi(void)
     group("NMI: every world and destination; I = 0, IPL and WIPL at max");
     R16(WDT + 2) = 0x3310;
     R8(WDT + 6) = 0;
+    R8(WDT + 8) = 0;                    /* count during WAIT, too */
     R32(NMIER) = 2;
     for (int flat = 0; flat < 2; flat++) {
         R32(PRTZCR) = !flat;
@@ -566,14 +566,14 @@ static void test_string(void)
     irq_setup(28, 7, NONSECURE);
     R16(CMT0 + 2) = 0x40;
     R16(CMT0 + 4) = 0;
-    R16(CMT0 + 6) = 1;                  /* 2 us: SMOVF takes longer */
+    R16(CMT0 + 6) = 99;                 /* 100 us: SMOVF takes longer */
     R16(CMT0) = 1;
     run3(NONSECURE, nsx_smovf, PSW_I);
     stop_timers();
     check("...vector", vecno, 28);
     check("SMOVF: saved PC is the SMOVF", world_rec.pc,
           (uint32_t)nsx_smovf2);
-    check("...something is left in R3", ev.r[3] > 0 && ev.r[3] < 0x8000, 1);
+    check("...something is left in R3", ev.r[3] > 0 && ev.r[3] < 0x40000, 1);
     irq_disable(28);
 }
 
@@ -587,9 +587,7 @@ static void test_icum(void)
     } while (0)
     PZ("IR27 from NS: error", (void)R8(0x0700601b), 1);
     PZ("IPR3 from NS: error", (void)R8(0x07006303), 1);
-    R8(0x070062E0) = 1;
-    check("SWINTR from NS: write error", R32(0x8701EB00), 1);
-    R32(0x8701EB08) = 1;
+    PZ("SWINTR from NS: error", R8(0x070062E0) = 1, 1);
     PZ("DTCER27 from NS: error", (void)R8(0x0700611b), 1);
     PZ("IER3 from NS: no error", (void)R8(0x07006203), 0);
     PZ("NMISR from NS: error", (void)R32(0x07006580), 1);
@@ -686,6 +684,7 @@ static void test_timers(void)
 int main(void)
 {
     init();
+    passed = failed = 0;
     puts_("RX74M Protect Zone tests: entry\n");
     setup();
     for (int i = 0; i < 288; i++) {

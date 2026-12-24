@@ -630,14 +630,14 @@ static void gpt_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     int reg = (addr & 0xff) / 4;
     uint32_t *r = s->gpt[ch];
     RX74MCounter *c = counter_of(s, RX74M_TIMER_MMIO_GPT, ch);
-    uint32_t cnt, old = 0;
+    uint32_t cnt;
 
-    /* In the registers up to GTCLR only the bits which are written count. */
-    if (reg > R_GTCLR) {
-        old = gpt_read_reg(s, ch, reg);
+    if (size != 4) {
+        /* Only 32-bit writes have an effect. */
+        qemu_log_mask(LOG_GUEST_ERROR, "rx74m_gpt%d: %d-bit write to 0x%02x "
+                      "ignored\n", ch, size * 8, reg * 4);
+        return;
     }
-    val = deposit32(old, (addr & 3) * 8, size * 8, val);
-
     if (reg == R_GTWP) {
         if (extract32(val, 8, 8) == 0xa5) {
             r[R_GTWP] = val & 0x1f;
@@ -862,6 +862,7 @@ static void rx74m_timer_reset_hold(Object *obj, ResetType type)
         s->wdt[i].cstpr = 0x80;
         s->wdt[i].written = 0;
         s->wdt[i].started = false;
+        s->wdt[i].flags = 0;
     }
 }
 

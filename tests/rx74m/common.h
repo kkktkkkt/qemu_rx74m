@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define UNUSED  __attribute__((unused))
@@ -43,6 +44,8 @@
 #define IWDT        0x87802200
 #define BUSERR_OA   0x8701E810
 #define SAU         0x81000400
+#define MBWERRSTAT  0x8701EB00
+#define MBWERRCLR   0x8701EB08
 
 #define PSW_I       0x00010000
 #define PSW_U       0x00020000
@@ -108,12 +111,47 @@ static UNUSED void putch(char c)
     R8(SCI12 + 4) = c;
 }
 
-/* UART and protection; 8 MHz (MOCO) / 8 = 1 Mbps */
+/* xxCKCR: stop the clock (SREQ, SRDY), change the source, start it again */
+static UNUSED void select_clock(uint32_t ckcr, uint8_t source)
+{
+    R8(ckcr) |= 0x40;
+    while (!(R8(ckcr) & 0x80)) {
+    }
+    R8(ckcr) = 0x40 | source;
+    R8(ckcr) = source;
+    while (R8(ckcr) & 0x80) {
+    }
+}
+
+/*
+ * What the tests need on the EK-RX74M, and on QEMU. The CPU and PCLKx stay
+ * at 8 MHz from the MOCO, which may be wrong by 10 %. SCICLK is the 24 MHz
+ * crystal, so that the bit rate is exact: 24 MHz / 8 / 3 = 1 Mbps
+ */
 static UNUSED void init(void)
 {
-    R32(SCI12 + 0x10) = 1 << 4 | 1 << 5 | 4;
-    R32(SCI12 + 8) = 0x10;
     R16(PRCR_S) = 0xa513;
+    R32(0x87803004) &= ~(1u << 31 | 1);             /* MSTPCRB: RSCI0, 12 */
+    R32(0x87803010) &= ~(1u << 31);                 /* MSTPCRE: GPT */
+    R32(0x87803014) &= ~0xf000;                     /* MSTPCRF: CMT, CMTW */
+    if (R8(0x87019032)) {                           /* MOSCCR */
+        R8(0x870190a2) = 9;                         /* MOSCWTCR */
+        R8(0x87019032) = 0;
+    }
+    while (!(R8(0x8701903c) & 8)) {                 /* OSCSF.MOSCSF */
+    }
+    select_clock(0x87019055, 3);
+
+    R8(0x87c00d14) = 0;                             /* PWPR_S */
+    R8(0x87c00d14) = 0x40;
+    R32(0x87c00878) = 0x0a010000;                   /* P114: TXD012 */
+    R32(0x87c0087c) = 0x0a010000;                   /* P115: RXD012 */
+
+    R32(SCI12 + 0x08) = 0;
+    R32(SCI12 + 0x14) = 1 << 15 | 1 << 12 | 2 << 8; /* 8 bits, LSB first */
+    R32(SCI12 + 0x10) = 2 << 8 | 1 << 4 | 1 << 5 | 4;
+    R32(SCI12 + 0x0c) = 3 << 4;                     /* TXD is high if TE = 0 */
+    R32(SCI12 + 0x08) = 0x10;
 }
 
 static UNUSED void puts_(const char *s)

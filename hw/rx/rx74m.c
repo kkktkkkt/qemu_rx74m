@@ -52,7 +52,7 @@
 #define CMRAM_SIZE          (1 * MiB)
 
 #define CPU_REGS_BASE       0x01000000
-#define CPU_REGS_SIZE       0x20000
+#define CPU_REGS_SIZE       0x11000
 #define A_SAU               0x00400
 #define A_CACHE_IFCAFCT     0x10004
 #define A_CACHE_OACAFCT     0x10044
@@ -132,12 +132,11 @@
 /* The option setting memory and the rest of the extra MRAM */
 #define EMRAM_BASE          0x06b00000
 #define EMRAM_SIZE          0x00500000
+#define A_MRAMSABR          0x0019f050      /* from EMRAM_BASE */
 
 /* BUSERRb index; every access of the CPU is recorded as an operand access */
 #define BUS_MASTER_CPU0OA   1
 #define BUSERR_SLERR        BIT(0)
-#define BUSERR_ILERR        BIT(4)
-#define BUSOAD_ILERROAD     BIT(0)
 #define BUSOAD_SLERROAD     BIT(1)
 #define BUSOAD_BWERROAD     BIT(2)
 
@@ -193,7 +192,7 @@ struct RX74MMachineState {
 
     SplitMemory cmram, dmram, sram, lram;
     MemoryRegion emram;
-    MemoryRegion emram_alias[2];
+    MemoryRegion emram_window[13];
     AliasView view[2];          /* [0] Secure, [1] Non-secure */
 
     /* The peripherals, addressed by the offset from PERIPH_BASE */
@@ -204,6 +203,7 @@ struct RX74MMachineState {
     uint8_t cpu_regs[CPU_REGS_SIZE];
 
     uint16_t rstsr1;            /* survives a reset */
+    uint16_t reset_cause;       /* flag of the reset which is requested */
     bool booted;                /* the power-on reset is over */
     uint32_t sabar[4];          /* what the memory map shows now */
 
@@ -232,6 +232,7 @@ static void rx74m_reset_request(RX74MMachineState *s, uint16_t cause)
         return;
     }
     s->rstsr1 |= cause;
+    s->reset_cause = cause;
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 }
 
@@ -249,30 +250,23 @@ static void buserr_update(RX74MMachineState *s)
                                         RX_ICUM_NMI_BUS), level);
 }
 
-static void buserr_record(RX74MMachineState *s, uint8_t flag, bool write)
+/*
+ * The RX74M records the errors of the CPU as SLERRSTAT, illegal addresses
+ * included; only a refused write to a RAM goes to MBWERRSTAT. A reset by
+ * BUSOAD does not depend on BUSINTEN. (Tested on the MCU; the manual allows
+ * other combinations.)
+ */
+static void buserr_record(RX74MMachineState *s, bool ram_write)
 {
-    uint32_t off = A_BUSERR + BUS_MASTER_CPU0OA * 0x10;
-    uint16_t oad = flag == BUSERR_ILERR ? BUSOAD_ILERROAD : BUSOAD_SLERROAD;
+    uint32_t off = ram_write ? A_MBWERRSTAT
+                             : A_BUSERR + BUS_MASTER_CPU0OA * 0x10;
 
-    if (write) {
-        /* The CPU does not wait for a write: "bufferable write error" */
-        s->periph_regs[A_MBWERRSTAT] |= 1;
-        if (reg16(s, A_BUSOAD) & BUSOAD_BWERROAD) {
-            rx74m_reset_request(s, RSTSR1_BUSRF);
-        } else {
-            buserr_update(s);
-        }
-        return;
-    }
-    if (!s->periph_regs[off]) {
-        /* Only the first error is recorded until it is cleared. */
-        s->periph_regs[off] = flag;
-    }
-    if ((s->periph_regs[off + 8] & 1) && (reg16(s, A_BUSOAD) & oad)) {
+    s->periph_regs[off] |= BUSERR_SLERR;
+    if (reg16(s, A_BUSOAD) & (ram_write ? BUSOAD_BWERROAD : BUSOAD_SLERROAD)) {
         rx74m_reset_request(s, RSTSR1_BUSRF);
-        return;
+    } else {
+        buserr_update(s);
     }
-    buserr_update(s);
 }
 
 /* Is there something at this address, bit 31 aside? */
@@ -283,6 +277,14 @@ static bool address_exists(hwaddr addr)
            (addr >= SRAM_BASE && addr < SRAM_BASE + SRAM0_SIZE + SRAM1_SIZE) ||
            (addr >= DMRAM_BASE && addr < DMRAM_BASE + DMRAM_SIZE) ||
            addr >= CMRAM_BASE;
+}
+
+/* A write which the CPU does not wait for ("bufferable") */
+static bool is_ram(hwaddr addr)
+{
+    addr &= ~(hwaddr)ALIAS_S;
+    return addr < LRAM_BASE + 2 * LRAM_SIZE ||
+           (addr >= SRAM_BASE && addr < SRAM_BASE + SRAM0_SIZE + SRAM1_SIZE);
 }
 
 static void background_error(AliasView *v, hwaddr addr, bool write,
@@ -296,8 +298,7 @@ static void background_error(AliasView *v, hwaddr addr, bool write,
                   write ? "write" : "read", (uint32_t)addr,
                   address_exists(addr) ? "wrong security attribute"
                                        : "illegal address");
-    buserr_record(v->s, address_exists(addr) ? BUSERR_SLERR : BUSERR_ILERR,
-                  write);
+    buserr_record(v->s, write && is_ram(addr));
 }
 
 static MemTxResult background_read(void *opaque, hwaddr addr, uint64_t *data,
@@ -508,6 +509,16 @@ static void rx74m_update_security(RX74MMachineState *s)
     }
     rx_icum_update(icum);
     rx74m_update_memory_map(s);
+}
+
+/* Manual table 16.29 */
+static bool periph_reserved(hwaddr off)
+{
+    return off < 0x006000 || (off >= 0x008000 && off < 0x010000) ||
+           (off >= 0x012000 && off < 0x018000) ||
+           (off >= 0x01b000 && off < 0x01c000) ||
+           (off >= 0x01f000 && off < 0x080000) ||
+           (off >= 0x0a0000 && off < 0x400000);
 }
 
 /* Does this peripheral answer to this alias? */
@@ -796,12 +807,11 @@ static MemTxResult periph_access(AliasView *v, hwaddr off, uint8_t *buf,
     MemTxAttrs attrs = { .secure = !v->ns };
     MemTxResult ret = MEMTX_ERROR;
 
-    if (off >= 0x100000 && off < 0x400000) {
-        /* Reserved */
+    if (periph_reserved(off)) {
         if (!write) {
             memset(buf, 0, size);
         }
-        buserr_record(s, BUSERR_ILERR, write);
+        buserr_record(s, false);
         return ret;
     }
     if (periph_visible(s, off, v->ns)) {
@@ -815,7 +825,7 @@ static MemTxResult periph_access(AliasView *v, hwaddr off, uint8_t *buf,
                       v->ns ? "Non-secure" : "Secure",
                       write ? "write" : "read",
                       (uint32_t)(PERIPH_BASE + off));
-        buserr_record(s, BUSERR_SLERR, write);
+        buserr_record(s, false);
     }
     return ret;
 }
@@ -859,7 +869,7 @@ static MemTxResult cpu_regs_read(void *opaque, hwaddr off, uint64_t *data,
             return MEMTX_ACCESS_ERROR;
         }
         if (v->ns) {
-            buserr_record(v->s, BUSERR_SLERR, false);
+            buserr_record(v->s, false);
             return MEMTX_ERROR;
         }
         switch (off - A_SAU) {
@@ -893,7 +903,7 @@ static MemTxResult cpu_regs_write(void *opaque, hwaddr off, uint64_t val,
             return MEMTX_ACCESS_ERROR;
         }
         if (v->ns) {
-            buserr_record(v->s, BUSERR_SLERR, true);
+            buserr_record(v->s, false);
             return MEMTX_ERROR;
         }
         switch (off - A_SAU) {
@@ -1043,16 +1053,26 @@ static void rx74m_machine_reset(MachineState *machine, ResetType type)
     RX74MMachineState *s = RX74M_MACHINE(machine);
     uint8_t *r = s->periph_regs;
     uint8_t rstsr0 = r[A_RSTSR0], rstsr2 = r[A_RSTSR2];
-    uint8_t bkr[BKR_SIZE];
+    uint8_t bkr[BKR_SIZE], buserr[A_BUSERR_END - A_BUSERR];
+    uint8_t mbwerrstat = r[A_MBWERRSTAT];
 
     /* What only a power-on reset initializes (manual tables 6.3 to 6.6) */
     memcpy(bkr, &r[A_BKR], BKR_SIZE);
+    memcpy(buserr, &r[A_BUSERR], sizeof(buserr));
     memset(r, 0, PERIPH_SIZE);
     memcpy(&r[A_BKR], bkr, BKR_SIZE);
     r[A_RSTSR2] = rstsr2;
     r[A_RSTSR0] = s->booted ? rstsr0 : 1;       /* PORF */
     s->booted = true;
+    if (s->reset_cause == RSTSR1_BUSRF) {
+        /* This reset keeps the record of its cause. */
+        memcpy(&r[A_BUSERR], buserr, sizeof(buserr));
+        r[A_MBWERRSTAT] = mbwerrstat;
+    }
+    s->reset_cause = 0;
     memset(memory_region_get_ram_ptr(&s->emram), 0xff, EMRAM_SIZE);
+    stl_le_p(memory_region_get_ram_ptr(&s->emram) + A_MRAMSABR,
+             0xe0ffc01f | s->cms << 5 | s->dms << 24);
     memset(s->cpu_regs, 0, sizeof(s->cpu_regs));
     r[A_SCKSCR] = 1;                    /* MOCO */
     r[A_SCICKCR] = 1;
@@ -1064,7 +1084,7 @@ static void rx74m_machine_reset(MachineState *machine, ResetType type)
     stw_le_p(&r[A_PLLCCR2], 0x0555);
     stw_le_p(&r[A_PLL2CCR2], 0x0555);
     r[A_PDCTRESWM] = 1;
-    memset(&r[A_MSTP], 0xff, 5 * 4);    /* MSTPCRA to MSTPCRE */
+    memset(&r[A_MSTP], 0xff, 6 * 4);    /* MSTPCRA to MSTPCRF */
     stl_le_p(&r[A_SRAMSABAR0], 0x001fe000);
     stl_le_p(&r[A_SRAMSABAR1], 0x001fe000);
     stl_le_p(&r[A_LRMSABAR0], 0x0007e000);
@@ -1087,6 +1107,19 @@ static void rx74m_machine_reset(MachineState *machine, ResetType type)
 
 static void rx74m_machine_init(MachineState *machine)
 {
+    /*
+     * The parts of the extra MRAM which can be read; the rest is a bus error.
+     * These are the areas which the boot firmware reports.
+     */
+    static const struct {
+        uint32_t addr, size;
+    } emram_windows[] = {
+        { 0x86c2e800, 0x200 }, { 0x06c4ec20, 0x060 }, { 0x86c9f020, 0x3e0 },
+        { 0x06c9f400, 0x400 }, { 0x86d80000, 0x20000 }, { 0x86e00400, 0x200 },
+        { 0x86e10600, 0x0f0 }, { 0x86e10710, 0x0f0 }, { 0x86e10a00, 0x100 },
+        { 0x06e20800, 0x080 }, { 0x06e20c00, 0x100 }, { 0x86e30e00, 0x080 },
+        { 0x06e30e80, 0x080 },
+    };
     RX74MMachineState *s = RX74M_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     uint32_t cmram_ns = CMRAM_SIZE - s->cms * 32 * KiB;
@@ -1127,11 +1160,6 @@ static void rx74m_machine_init(MachineState *machine)
                               "rx74m.unmapped", 2 * GiB);
         memory_region_add_subregion_overlap(sysmem, alias, &v->background,
                                             -1);
-        memory_region_init_alias(&s->emram_alias[ns], OBJECT(s),
-                                 "rx74m.extra-mram-alias", &s->emram, 0,
-                                 EMRAM_SIZE);
-        memory_region_add_subregion(sysmem, alias + EMRAM_BASE,
-                                    &s->emram_alias[ns]);
         memory_region_init_io(&v->cpu_regs, OBJECT(s), &cpu_regs_ops, v,
                               "rx74m.cpu-registers", CPU_REGS_SIZE);
         memory_region_add_subregion(sysmem, alias + CPU_REGS_BASE,
@@ -1140,6 +1168,16 @@ static void rx74m_machine_init(MachineState *machine)
                               ns ? "rx74m.periph-ns" : "rx74m.periph-s",
                               PERIPH_SIZE);
         memory_region_add_subregion(sysmem, alias + PERIPH_BASE, &v->periph);
+    }
+
+    for (int i = 0; i < ARRAY_SIZE(emram_windows); i++) {
+        hwaddr addr = emram_windows[i].addr;
+        hwaddr off = (addr & ~(hwaddr)ALIAS_S) - EMRAM_BASE;
+
+        memory_region_init_alias(&s->emram_window[i], OBJECT(s),
+                                 "rx74m.extra-mram-window", &s->emram, off,
+                                 emram_windows[i].size);
+        memory_region_add_subregion(sysmem, addr, &s->emram_window[i]);
     }
 
     rx74m_create_devices(s);

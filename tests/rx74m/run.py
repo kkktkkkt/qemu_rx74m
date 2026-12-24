@@ -43,13 +43,13 @@ def run(name, tmp):
                            '-display', 'none', '-monitor', 'none',
                            '-serial', 'stdio', '-kernel', str(elf)],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          text=True) as qemu:
+                          text=True, errors='replace') as qemu:
         timer = threading.Timer(args.timeout, qemu.kill)
         timer.start()
         try:
             for line in qemu.stdout:
                 print(line, end='')
-                result = re.match(r'DONE pass=(\w+) fail=(\w+)', line)
+                result = re.search(r'DONE pass=(\w+) fail=(\w+)', line)
                 if result:
                     return int(result[1], 16), int(result[2], 16)
         finally:

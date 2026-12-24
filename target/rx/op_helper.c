@@ -63,6 +63,15 @@ void HELPER(set_psw_rte)(CPURXState *env, uint32_t psw)
     _set_psw(env, psw, 1);
 }
 
+void HELPER(rtfi_end)(CPURXState *env)
+{
+    if (env->fir_active) {
+        env->fir_active = false;
+        env->bpsw = env->fir_bpsw;
+        env->bpc = env->fir_bpc;
+    }
+}
+
 uint32_t HELPER(pack_psw)(CPURXState *env)
 {
     return rx_cpu_pack_psw(env);
@@ -651,9 +660,9 @@ void HELPER(mvtc_pz)(CPURXState *env, uint32_t val, uint32_t cr)
 
             if (bwid >= RX_NUM_WORLDS) {
                 qemu_log_mask(LOG_GUEST_ERROR, "WID.BWID = 3 is prohibited\n");
-            } else {
-                env->bwid = bwid;
+                bwid = RX_WORLD_NONSECURE;      /* like the RX74M */
             }
+            env->bwid = bwid;
         }
         break;
     default:
