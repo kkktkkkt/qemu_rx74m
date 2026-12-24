@@ -26,6 +26,18 @@
 | 同じバイナリを2回実行 | 出力の先頭 6000 バイトが一致 |
 | RX62N(`gdbsim-r5f562n8`)を変更前と比較 | 整数、浮動小数点、ソート、ストリング、INT、CMT 割り込みは同じ。RACW だけ異なる(3.4) |
 
+### RX FSP の標準 Hypervisor(`bsp_pz_hypervisor.c`)
+
+e2 studio で作った Secure/Non-secure の2プロジェクト(LED 点滅)を実行した結果です。
+
+| 構成 | 結果 |
+|---|---|
+| Secure のみ(ビルド済み ELF を無改造) | Root から Secure へ移り、LED 点滅を継続。セキュリティ違反なし |
+| Secure と Non-secure | Non-secure は始まらない。Secure のソースに `R_BSP_NonSecureEnter()` の呼び出しがないため |
+| Secure の `hal_entry()` に上の呼び出しを追加(作業用コピー) | TRCALL #0 で Non-secure が起動。Non-secure からの SSC(クロック取得)が往復し、Non-secure が LED 点滅を継続。セキュリティ違反なし |
+
+端子は記憶域だけのモデルなので、PMSAR(端子の属性)による可否は確認できていません。
+
 ### 実機ログとの比較
 
 | 項目 | 実機 | QEMU |
