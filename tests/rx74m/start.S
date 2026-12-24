@@ -132,7 +132,10 @@ stub_\n:
     world_handler _s_handler
 
 /* Secure snippets */
-    .global _s_loop, _s_trcall, _s_int, _s_undef, _s_fetch_ns
+    .global _s_ok, _s_loop, _s_trcall, _s_int, _s_undef, _s_fetch_ns
+_s_ok:
+    trcall  #3
+    nop
 _s_loop:
     bra     _s_loop
 _s_trcall:

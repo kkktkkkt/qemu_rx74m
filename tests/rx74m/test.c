@@ -72,7 +72,7 @@ extern char s_handler[], s_loop[], s_trcall[], s_int[], s_undef[];
 extern char s_fetch_ns[];
 extern char ns_handler[], ns_loop[], ns_trcall[], ns_read_s[], ns_call_s[];
 extern char ns_undef[], ns_ipl[], ns_int[], ns_int_reg[], ns_regs[];
-extern char fast_handler[], ns_push[];
+extern char fast_handler[], ns_push[], s_ok[];
 extern char ns_wait[], ns_priv[], ns_bad_stack[], ns_ok[];
 
 uint32_t main_sp;
@@ -180,7 +180,7 @@ static void irq_setup(int vec, int ipr, int world)
     /* Configure it as a Secure interrupt, then give it away. */
     *sar &= ~(1u << (vec % 32));
     R8(IR(vec)) = 0;
-    R8(IPR(vec >= 27 && vec < 32 ? vec - 24 : vec)) = ipr;
+    R8(IPR(vec == 26 ? 8 : vec >= 27 && vec < 32 ? vec - 24 : vec)) = ipr;
     R8(IER(vec)) |= 1 << (vec % 8);
     if (world == NONSECURE) {
         *sar |= 1u << (vec % 32);
@@ -214,6 +214,14 @@ static void test_reset_values(void)
     check("WID: BWID = 3 is refused", GET_CR(wid), 0);
 }
 
+static void set_vectors(uint32_t s, uint32_t ns)
+{
+    for (int i = 0; i < 256; i++) {
+        s_vectors[i] = s;
+        ns_vectors[i] = ns;
+    }
+}
+
 static void setup(void)
 {
     R32(SRAMSABAR0) = 0x40000;
@@ -224,10 +232,7 @@ static void setup(void)
     SET_CR(intb, root_intb);
     TR_SET(trctb, root_trctb);
     TR_SET(wintb, root_wintb);
-    for (int i = 0; i < 256; i++) {
-        s_vectors[i] = (uint32_t)s_handler;
-        ns_vectors[i] = (uint32_t)ns_handler;
-    }
+    set_vectors((uint32_t)s_handler, (uint32_t)ns_handler);
     for (int i = 0; i < 32; i++) {
         ns_exc_vectors[i] = (uint32_t)ns_handler;
     }
@@ -249,7 +254,6 @@ static void test_fast_interrupt(void)
     fast_count = 0;
     SET_CR(fintv, fast_handler);
     irq_setup(26, 1, SECURE);
-    R8(IPR(8)) = 1;
     irq_setup(27, 1, SECURE);
     R16(FIR) = 0x8000 | 27;
     R8(SWINTR + 1) = 1;
@@ -440,6 +444,187 @@ static void test_interrupts(void)
     check("SWINTR of the other world", R8(IR(27)), 0);
     check("IPR of the other world", R8(0x07006303), 0);
     irq_disable(27);
+}
+
+static void putdec(uint32_t v)
+{
+    if (v >= 10) {
+        putdec(v / 10);
+    }
+    putch('0' + v % 10);
+}
+
+/* The condition of acceptance for a Secure interrupt which is pending */
+static void test_nsic(void)
+{
+    static const uint8_t iprs[] = { 1, 15, 16, 31 };
+
+    puts_("Secure interrupt pending: running world, NSIC, PSW.I, IPR\n");
+    for (int i = 0; i < 2 * 2 * 2 * 4; i++) {
+        uint32_t world = i & 16 ? SECURE : NONSECURE;
+        uint32_t nsic = i >> 3 & 1, psw_i = i >> 2 & 1, ipr = iprs[i & 3];
+        uint32_t want = psw_i || (world == NONSECURE && nsic && ipr >= 16);
+        uint32_t got;
+
+        SET_CR(ivc, nsic << 24);
+        irq_setup(27, ipr, SECURE);
+        R8(SWINTR) = 1;
+        run(world, world == SECURE ? s_ok : ns_ok, psw_i ? PSW_I : 0);
+        /* The snippet ends with TRCALL #3 if nothing interrupts it. */
+        got = ev.n == (world == SECURE ? EV_TRCALL + 2 : EV_WINT + SECURE);
+        puts_(world == SECURE ? "  S  NSIC=" : "  NS NSIC=");
+        putdec(nsic);
+        puts_(" I=");
+        putdec(psw_i);
+        puts_(" IPR=");
+        putdec(ipr);
+        puts_(got ? " accepted\n" : " held\n");
+        check("acceptance", got, want);
+        check("... or the program goes on", ev.n == EV_TRCALL + 3, !want);
+        check("... IR is kept while held", R8(IR(27)), !want);
+    }
+
+    /* With NSIC = 1, PSW.IPL cannot hold it either, but WPRI.WIPL can. */
+    SET_CR(ivc, 1 << 24);
+    irq_setup(27, 16, SECURE);
+    R8(SWINTR) = 1;
+    SET_CR(wpri, PSW_IPL(16));
+    run(NONSECURE, ns_ok, PSW_IPL(15));
+    check("NSIC = 1, WIPL = 16", ev.n, EV_TRCALL + 3);
+    SET_CR(wpri, PSW_IPL(15));
+    run(NONSECURE, ns_ok, PSW_IPL(15));
+    check("NSIC = 1, WIPL = 15", ev.n, EV_WINT + SECURE);
+    check("... saved PSW", ev.psw, PSW_IPL(15));
+    check("... IPL", ev.cur_psw >> 24, 16);
+    SET_CR(wpri, 0);
+
+    /* In user mode, and by a timer while the program runs */
+    R8(SWINTR) = 1;
+    run(NONSECURE, ns_ok, PSW_PM | PSW_U);
+    check("NSIC = 1, user mode", ev.n, EV_WINT + SECURE);
+    irq_disable(27);
+    irq_setup(28, 16, SECURE);
+    R16(CMT0 + 2) = 0x40;
+    R16(CMT0 + 6) = 99;
+    R16(CMT0) = 1;
+    run(NONSECURE, ns_loop, PSW_IPL(15));
+    R16(CMT0) = 0;
+    check("NSIC = 1, CMT0", ev.n, EV_WINT + SECURE);
+    check("... BWINM", ev.ivc & 0xff, 28);
+    irq_disable(28);
+    SET_CR(ivc, 0);
+}
+
+static void request_irq(int vec, int world)
+{
+    uint32_t alias = world == NONSECURE ? 0x80000000 : 0;
+
+    switch (vec) {
+    case 26:
+        R8(SWINTR + 1 - alias) = 1;
+        break;
+    case 27:
+        R8(SWINTR - alias) = 1;
+        break;
+    case 28:
+        R16(CMT0 + 2) = 0x40;
+        R16(CMT0 + 6) = 99;
+        R16(CMT0) = 1;
+        break;
+    case 30:
+        R16(CMTW0 + 4) = 1 << 3;
+        R16(CMTW0 + 8) = 0x8000;
+        R32(CMTW0 + 0x10) = 0;
+        R32(CMTW0 + 0x14) = 99;
+        R16(CMTW0) = 1;
+        break;
+    case 144:
+        R32(0x8742BF10) = 1;
+        R32(GPT0) = 0xa500;
+        R32(GPT0 + 0x64) = 799;
+        R32(GPT0 + 0x38) = 0x40;
+        R32(GPT0 + 0x30) = 1;
+        R32(GPT0 + 0x2c) = 1;
+        break;
+    }
+}
+
+static void stop_timers(void)
+{
+    R16(CMT0) = 0;
+    R16(CMTW0) = 0;
+    R32(GPT0) = 0xa500;
+    R32(GPT0 + 0x2c) = 0;
+    R32(0x8742BF10) = 0;
+}
+
+/* Is the handler of exactly this world and vector the one which ran? */
+static uint32_t handler_ran(uint32_t world)
+{
+    return ev.n == EV_TRCALL + 2 && (world_rec.wid & 3) == world;
+}
+
+/* Every source can be given to either world, whichever world is running. */
+static void test_destinations(void)
+{
+    static const uint8_t vecs[] = { 26, 27, 28, 30, 144 };
+
+    /* Any other vector would end in TRCALL #1. */
+    set_vectors((uint32_t)s_trcall, (uint32_t)ns_trcall);
+    R16(SLIR144) = 0x107;
+
+    puts_("Destination of the interrupts: vector, running world\n");
+    for (int i = 0; i < 5 * 4; i++) {
+        int vec = vecs[i / 4];
+        uint32_t dest = i & 2 ? NONSECURE : SECURE;
+        uint32_t running = i & 1 ? NONSECURE : SECURE;
+
+        s_vectors[vec] = (uint32_t)s_handler;
+        ns_vectors[vec] = (uint32_t)ns_handler;
+        world_rec.wid = 0;
+        irq_setup(vec, 9, dest);
+        request_irq(vec, dest);
+        run(running, running == SECURE ? s_loop : ns_loop, PSW_I);
+        stop_timers();
+
+        puts_("  ");
+        putdec(vec);
+        puts_(running == SECURE ? " in S  -> " : " in NS -> ");
+        if (running != dest) {
+            /* Root arbitrates, and passes it on as a hypervisor does. */
+            check("arbitration by Root", ev.n, EV_WINT + dest);
+            check("... WID", ev.wid, dest << 16 | running << 8);
+            check("... BWINM", ev.ivc & 0xff, vec);
+            puts_("Root -> ");
+            run(dest, (char *)(dest == SECURE ? s_vectors : ns_vectors)
+                              [ev.ivc & 0xff], PSW_IPL(9));
+        } else {
+            check("saved PC", world_rec.pc - (uint32_t)(running == SECURE ?
+                  s_loop : ns_loop) < 4, 1);
+        }
+        check("handler of the destination", handler_ran(dest), 1);
+        puts_(!handler_ran(dest) ? "FAIL\n" :
+              dest == SECURE ? "S handler\n" : "NS handler\n");
+        irq_disable(vec);
+        s_vectors[vec] = (uint32_t)s_trcall;
+        ns_vectors[vec] = (uint32_t)ns_trcall;
+    }
+
+    /* One for each world at the same time: the higher level goes first. */
+    s_vectors[26] = (uint32_t)s_handler;
+    ns_vectors[27] = (uint32_t)ns_handler;
+    irq_setup(26, 20, SECURE);
+    irq_setup(27, 10, NONSECURE);
+    request_irq(27, NONSECURE);
+    request_irq(26, SECURE);
+    run(NONSECURE, ns_loop, PSW_I);
+    check("both pending: Secure first", ev.n, EV_WINT + SECURE);
+    check("... BWINM", ev.ivc & 0xff, 26);
+    run(NONSECURE, ns_loop, PSW_I);
+    check("... then Non-secure", handler_ran(NONSECURE), 1);
+    irq_disable(26);
+    irq_disable(27);
+    set_vectors((uint32_t)s_handler, (uint32_t)ns_handler);
 }
 
 /* Count the periods of an interrupt in "ticks" of a free running CMTW. */
@@ -759,6 +944,8 @@ int main(void)
     test_isolation();
     test_int();
     test_interrupts();
+    test_nsic();
+    test_destinations();
     test_timers();
     test_sci();
     test_bus();
