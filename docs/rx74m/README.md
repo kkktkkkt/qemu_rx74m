@@ -40,6 +40,10 @@ build\qemu-system-rx.exe -M rx74m -icount shift=1 -display none -serial stdio -k
 | `-serial stdio` | 1つ目の `-serial` は RSCI12。2つ目からは RSCI0、RSCI1、… の順 |
 | `-M rx74m,cms=16,dms=12` | Secure 領域のサイズ。コード MRAM は 32 KB 単位、データ MRAM は 2 KB 単位 |
 
+SCI の出力を Tera Term などの端末ソフトで見るときは、`-serial stdio` の代わりに
+`-serial tcp:127.0.0.1:5555,server=on,wait=on` を指定し、TCP/IP で `127.0.0.1` のポート 5555 に接続します(Telnet ではなく「その他」)。
+接続するまでファームウェアは始まりません。
+
 `cms` と `dms` は、実機に書き込む境界設定に合わせてください。既定値は Secure がコード 512 KB、データ 24 KB です。
 
 終了は Ctrl+C です。`-serial mon:stdio` にすると Ctrl+A → X で終了でき、Ctrl+A → C でモニタに切り替わります。
