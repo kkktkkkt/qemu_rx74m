@@ -28,6 +28,7 @@
 #include "hw/core/loader.h"
 #include "fpu/softfloat.h"
 #include "tcg/debug-assert.h"
+#include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
 
 static void rx_cpu_set_pc(CPUState *cs, vaddr value)
@@ -51,6 +52,7 @@ static TCGTBCPUState rx_get_tb_cpu_state(CPUState *cs)
 
     flags = FIELD_DP32(flags, PSW, PM, env->psw_pm);
     flags = FIELD_DP32(flags, PSW, U, env->psw_u);
+    flags = FIELD_DP32(flags, TBFLAGS, WORLD, env->wid);
 
     return (TCGTBCPUState){ .pc = env->pc, .flags = flags };
 }
@@ -75,12 +77,18 @@ static void rx_restore_state_to_opc(CPUState *cs,
 
 static bool rx_cpu_has_work(CPUState *cs)
 {
-    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIR);
+    /* WAIT is only left by an interrupt which can be accepted. */
+    return cpu_test_interrupt(cs, CPU_INTERRUPT_NMI) ||
+           rx_cpu_irq_acceptable(cpu_env(cs),
+                                 qatomic_read(&cs->interrupt_request));
 }
 
 static int rx_cpu_mmu_index(CPUState *cs, bool ifunc)
 {
-    return 0;
+    CPURXState *env = cpu_env(cs);
+
+    return (env->psw_pm ? RX_MMU_USER : 0) |
+           (env->wid == RX_WORLD_NONSECURE ? RX_MMU_NONSECURE : 0);
 }
 
 static void rx_cpu_reset_hold(Object *obj, ResetType type)
@@ -103,7 +111,14 @@ static void rx_cpu_reset_hold(Object *obj, ResetType type)
     }
     rx_cpu_unpack_psw(env, 0, 1);
     env->regs[0] = env->isp = env->usp = 0;
-    env->fpsw = 0;
+    env->fpsw = R_FPSW_DN_MASK;
+    env->extb = 0xffffff80;
+    env->world_regs[RX_WORLD_SECURE].extb = 0xffffff80;
+    env->world_regs[RX_WORLD_NONSECURE].extb = 0x7fffff80;
+    env->trctb = env->wintb = 0x80000000;
+    env->dcr[0] = R_FPSW_DN_MASK;
+    env->dcr[2] = R_DECNT_EHM_MASK;
+    set_float_rounding_mode(float_round_nearest_even, &env->fp_status);
     set_flush_to_zero(1, &env->fp_status);
     set_flush_inputs_to_zero(1, &env->fp_status);
     /*
@@ -123,6 +138,7 @@ static void rx_cpu_reset_hold(Object *obj, ResetType type)
      * be the correct setting.
      */
     set_float_ftz_detection(float_ftz_before_rounding, &env->fp_status);
+    env->dfp_status = env->fp_status;
 }
 
 static ObjectClass *rx_cpu_class_by_name(const char *cpu_model)
@@ -163,15 +179,28 @@ static void rx_cpu_set_irq(void *opaque, int no, int request)
 {
     RXCPU *cpu = opaque;
     CPUState *cs = CPU(cpu);
-    int irq = request & 0xff;
+    int irq = FIELD_EX32(request, IRQREQ, VECTOR);
 
     static const int mask[] = {
         [RX_CPU_IRQ] = CPU_INTERRUPT_HARD,
         [RX_CPU_FIR] = CPU_INTERRUPT_FIR,
     };
-    if (irq) {
+
+    if (no == RX_CPU_NMI) {
+        /* Edge: stays pending until the CPU accepts it. */
+        if (irq) {
+            cpu->env.nmi_world = FIELD_EX32(request, IRQREQ, WORLD);
+            cpu_interrupt(cs, CPU_INTERRUPT_NMI);
+        }
+        return;
+    }
+    if (no == RX_CPU_FIR && irq) {
+        cpu->env.req_fir = irq;
+        cpu_interrupt(cs, mask[no]);
+    } else if (irq) {
         cpu->env.req_irq = irq;
-        cpu->env.req_ipl = (request >> 8) & 0x0f;
+        cpu->env.req_ipl = FIELD_EX32(request, IRQREQ, IPL);
+        cpu->env.req_world = FIELD_EX32(request, IRQREQ, WORLD);
         cpu_interrupt(cs, mask[no]);
     } else {
         cpu_reset_interrupt(cs, mask[no]);
@@ -189,20 +218,79 @@ static bool rx_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
                             MMUAccessType access_type, int mmu_idx,
                             bool probe, uintptr_t retaddr)
 {
+    CPURXState *env = cpu_env(cs);
     uint32_t address, physical, prot;
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
 
     /* Linear mapping */
     address = physical = addr & TARGET_PAGE_MASK;
     prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
-    tlb_set_page(cs, address, physical, prot, mmu_idx, TARGET_PAGE_SIZE);
+
+    if (env->v3e) {
+        bool cpu_ns = mmu_idx & RX_MMU_NONSECURE;
+        bool addr_ns = rx_addr_is_nonsecure(addr);
+
+        /*
+         * Security attribution unit. Root and Secure may access Non-secure
+         * data, and fetch Non-secure code until AAS.NS forbids it.
+         */
+        if (cpu_ns != addr_ns) {
+            if (cpu_ns || (access_type == MMU_INST_FETCH && env->sau_aas)) {
+                if (probe) {
+                    return false;
+                }
+                if (access_type == MMU_INST_FETCH) {
+                    env->sau_sests |= R_SAU_SESTS_ISER_MASK;
+                } else {
+                    env->sau_sests |= R_SAU_SESTS_DSER_MASK;
+                    env->sau_sea = addr;
+                }
+                cs->exception_index = RX_EXCP_SECURE;
+                cpu_loop_exit_restore(cs, retaddr);
+            }
+            if (env->sau_aas) {
+                prot &= ~PAGE_EXEC;
+            }
+        }
+        attrs = (MemTxAttrs) {
+            .secure = !addr_ns,
+            .user = mmu_idx & RX_MMU_USER,
+        };
+    }
+    tlb_set_page_with_attrs(cs, address, physical, attrs, prot, mmu_idx,
+                            TARGET_PAGE_SIZE);
     return true;
+}
+
+static void rx_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
+                                         vaddr addr, unsigned size,
+                                         MMUAccessType access_type,
+                                         int mmu_idx, MemTxAttrs attrs,
+                                         MemTxResult response,
+                                         uintptr_t retaddr)
+{
+    if (!cpu_env(cs)->v3e) {
+        return;
+    }
+    if (access_type == MMU_INST_FETCH) {
+        /* A bus error on a fetch is a secure exception when it is executed. */
+        cs->exception_index = RX_EXCP_SECURE;
+        cpu_loop_exit_restore(cs, retaddr);
+    } else if (response == MEMTX_ACCESS_ERROR) {
+        /* User mode access to the registers of the CPU itself */
+        cs->exception_index = RX_EXCP_ACCESS;
+        cpu_loop_exit_restore(cs, retaddr);
+    }
+    /* Other data errors are reported by the bus, not by the CPU. */
 }
 
 static void rx_cpu_init(Object *obj)
 {
     RXCPU *cpu = RX_CPU(obj);
 
-    qdev_init_gpio_in(DEVICE(cpu), rx_cpu_set_irq, 2);
+    cpu->env.v3e = RX_CPU_GET_CLASS(obj)->v3e;
+    qdev_init_gpio_in(DEVICE(cpu), rx_cpu_set_irq, 3);
+    qdev_init_gpio_out_named(DEVICE(cpu), &cpu->env.dfpu_irq, "dfpu", 1);
 }
 
 #include "hw/core/sysemu-cpu-ops.h"
@@ -224,6 +312,7 @@ static const TCGCPUOps rx_tcg_ops = {
     .restore_state_to_opc = rx_restore_state_to_opc,
     .mmu_index = rx_cpu_mmu_index,
     .tlb_fill = rx_cpu_tlb_fill,
+    .do_transaction_failed = rx_cpu_do_transaction_failed,
     .pointer_wrap = cpu_pointer_wrap_uint32,
 
     .cpu_exec_interrupt = rx_cpu_exec_interrupt,
@@ -274,10 +363,22 @@ static const TypeInfo rx62n_rx_cpu_info = {
     .parent = TYPE_RX_CPU,
 };
 
+static void rx74m_cpu_class_init(ObjectClass *klass, const void *data)
+{
+    RX_CPU_CLASS(klass)->v3e = true;
+}
+
+static const TypeInfo rx74m_rx_cpu_info = {
+    .name = TYPE_RX74M_CPU,
+    .parent = TYPE_RX_CPU,
+    .class_init = rx74m_cpu_class_init,
+};
+
 static void rx_cpu_register_types(void)
 {
     type_register_static(&rx_cpu_info);
     type_register_static(&rx62n_rx_cpu_info);
+    type_register_static(&rx74m_rx_cpu_info);
 }
 
 type_init(rx_cpu_register_types)
