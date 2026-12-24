@@ -77,6 +77,9 @@ config SH_INTC
 config RX_ICU
     bool
 
+config RX_ICUM
+    bool
+
 config LOONGSON_LIOINTC
     bool
 

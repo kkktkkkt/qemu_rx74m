@@ -1046,38 +1046,290 @@ static bool trans_MACLO(DisasContext *ctx, arg_MACLO *a)
     return true;
 }
 
-/* mvfachi rd */
-static bool trans_MVFACHI(DisasContext *ctx, arg_MVFACHI *a)
+/* mvfac{hi,lo,mi,gu} #imm,Asrc,rd */
+static bool trans_MVFAC(DisasContext *ctx, arg_MVFAC *a)
 {
-    prt("mvfachi\tr%d", a->rd);
+    static const char part[][3] = { "hi", "lo", "mi", "gu" };
+
+    prt("mvfac%s\t#%d,a%d,r%d", part[a->k], (a->nb ? 0 : 2) | a->c, a->a,
+        a->rd);
     return true;
 }
 
-/* mvfacmi rd */
-static bool trans_MVFACMI(DisasContext *ctx, arg_MVFACMI *a)
+/* mvtac{hi,lo,gu} rs,Adest */
+static bool trans_MVTAC(DisasContext *ctx, arg_MVTAC *a)
 {
-    prt("mvfacmi\tr%d", a->rd);
+    static const char part[][3] = { "hi", "lo", "??", "gu" };
+
+    prt("mvtac%s\tr%d,a%d", part[a->k], a->rs, a->a);
     return true;
 }
 
-/* mvtachi rs */
-static bool trans_MVTACHI(DisasContext *ctx, arg_MVTACHI *a)
+/* racw, racl, rdacw, rdacl #imm,Adest */
+static bool trans_RAC(DisasContext *ctx, arg_RAC *a)
 {
-    prt("mvtachi\tr%d", a->rs);
+    prt("r%sac%c\t#%d,a%d", a->d ? "d" : "", a->l ? 'l' : 'w', a->imm + 1,
+        a->a);
     return true;
 }
 
-/* mvtaclo rs */
-static bool trans_MVTACLO(DisasContext *ctx, arg_MVTACLO *a)
+#define ACCOP(name, mnemonic)                                           \
+    static bool trans_##name(DisasContext *ctx, arg_##name *a)          \
+    {                                                                   \
+        prt(mnemonic "\tr%d,r%d,a%d", a->rs, a->rs2, a->a);             \
+        return true;                                                    \
+    }
+
+ACCOP(MULLH, "mullh")
+ACCOP(EMULA, "emula")
+ACCOP(MACLH, "maclh")
+ACCOP(EMACA, "emaca")
+ACCOP(MSBHI, "msbhi")
+ACCOP(MSBLO, "msblo")
+ACCOP(MSBLH, "msblh")
+ACCOP(EMSBA, "emsba")
+
+#define PRT_RRR(name, mnemonic)                                         \
+    static bool trans_##name##_rrr(DisasContext *ctx, arg_##name##_rrr *a) \
+    {                                                                   \
+        prt(mnemonic "\tr%d,r%d,r%d", a->rs, a->rs2, a->rd);            \
+        return true;                                                    \
+    }
+
+PRT_RRR(XOR, "xor")
+PRT_RRR(FADD, "fadd")
+PRT_RRR(FSUB, "fsub")
+PRT_RRR(FMUL, "fmul")
+
+#define PRT_RR(name, mnemonic)                                          \
+    static bool trans_##name(DisasContext *ctx, arg_##name *a)          \
+    {                                                                   \
+        prt(mnemonic "\tr%d,r%d", a->rs, a->rd);                        \
+        return true;                                                    \
+    }
+
+PRT_RR(STZ_rr, "stz")
+PRT_RR(STNZ_rr, "stnz")
+
+static bool trans_MOVCO(DisasContext *ctx, arg_MOVCO *a)
 {
-    prt("mvtaclo\tr%d", a->rs);
+    prt("movco\tr%d,[r%d]", a->rs, a->rd);
     return true;
 }
 
-/* racw #imm */
-static bool trans_RACW(DisasContext *ctx, arg_RACW *a)
+static bool trans_MOVLI(DisasContext *ctx, arg_MOVLI *a)
 {
-    prt("racw\t#%d", a->imm + 1);
+    prt("movli\t[r%d],r%d", a->rs, a->rd);
+    return true;
+}
+
+static bool trans_UTOF(DisasContext *ctx, arg_UTOF *a)
+{
+    prt_ldmi(ctx, "utof", a->ld, a->mi, a->rs, a->rd);
+    return true;
+}
+
+static bool trans_FTOU(DisasContext *ctx, arg_FTOU *a)
+{
+    prt_ldmi(ctx, "ftou", a->ld, RX_IM_LONG, a->rs, a->rd);
+    return true;
+}
+
+static bool trans_FSQRT(DisasContext *ctx, arg_FSQRT *a)
+{
+    prt_ldmi(ctx, "fsqrt", a->ld, RX_IM_LONG, a->rs, a->rd);
+    return true;
+}
+
+static bool prt_bfmov(DisasContext *ctx, const char *insn, int rs, int rd)
+{
+    uint32_t imm = li(ctx, 2);
+    int dlsb = extract32(imm, 5, 5);
+
+    prt("%s\t#%d,#%d,#%d,r%d,r%d", insn, (dlsb - extract32(imm, 0, 5)) & 31,
+        dlsb, (extract32(imm, 10, 5) - dlsb) & 31, rs, rd);
+    return true;
+}
+
+static bool trans_BFMOV(DisasContext *ctx, arg_BFMOV *a)
+{
+    return prt_bfmov(ctx, "bfmov", a->rs, a->rd);
+}
+
+static bool trans_BFMOVZ(DisasContext *ctx, arg_BFMOVZ *a)
+{
+    return prt_bfmov(ctx, "bfmovz", a->rs, a->rd);
+}
+
+/* register banks */
+static bool trans_SAVE_i(DisasContext *ctx, arg_SAVE_i *a)
+{
+    prt("save\t#%d", a->imm);
+    return true;
+}
+
+static bool trans_SAVE_r(DisasContext *ctx, arg_SAVE_r *a)
+{
+    prt("save\tr%d", a->rs);
+    return true;
+}
+
+static bool trans_RSTR_i(DisasContext *ctx, arg_RSTR_i *a)
+{
+    prt("rstr\t#%d", a->imm);
+    return true;
+}
+
+static bool trans_RSTR_r(DisasContext *ctx, arg_RSTR_r *a)
+{
+    prt("rstr\tr%d", a->rs);
+    return true;
+}
+
+/* Protect Zone */
+static bool trans_TRCALL(DisasContext *ctx, arg_TRCALL *a)
+{
+    prt("trcall\t#%d", a->imm);
+    return true;
+}
+
+static bool trans_TRRTE(DisasContext *ctx, arg_TRRTE *a)
+{
+    prt("trrte");
+    return true;
+}
+
+static bool trans_TRMVTC_i(DisasContext *ctx, arg_TRMVTC_i *a)
+{
+    prt("trmvtc\t#0x%08x,cr%d", a->imm, a->cr);
+    return true;
+}
+
+static bool trans_TRMVTC_r(DisasContext *ctx, arg_TRMVTC_r *a)
+{
+    prt("trmvtc\tr%d,cr%d", a->rs, a->cr);
+    return true;
+}
+
+static bool trans_TRMVFC(DisasContext *ctx, arg_TRMVFC *a)
+{
+    prt("trmvfc\tcr%d,r%d", a->cr, a->rd);
+    return true;
+}
+
+/* double precision FPU */
+static bool trans_DOP(DisasContext *ctx, arg_DOP *a)
+{
+    static const char * const op3[16] = {
+        [0] = "dadd", [1] = "dsub", [2] = "dmul", [5] = "ddiv",
+    };
+    static const char * const cmp[16] = {
+        [1] = "un", [2] = "eq", [4] = "lt", [6] = "le",
+    };
+    static const char * const op2[2][16] = {
+        { [0] = "dmov.d", [1] = "dabs", [2] = "dneg" },
+        { [0] = "dsqrt", [8] = "dtoi", [9] = "dtou", [12] = "dtof",
+          [13] = "dround" },
+    };
+    uint32_t operands = li(ctx, 2);
+    int rs2 = extract32(operands, 4, 4);
+    int op = extract32(operands, 0, 4);
+    int rd = extract32(operands, 12, 4);
+    int rs = extract32(operands, 8, 4);
+
+    if (op3[op]) {
+        prt("%s\tdr%d,dr%d,dr%d", op3[op], rs, rs2, rd);
+    } else if (op == 8 && cmp[rd]) {
+        prt("dcmp%s\tdr%d,dr%d", cmp[rd], rs, rs2);
+    } else if (op >= 12 && op <= 13 && op2[op - 12][rs]) {
+        prt("%s\tdr%d,dr%d", op2[op - 12][rs], rs2, rd);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool trans_DMOV_to(DisasContext *ctx, arg_DMOV_to *a)
+{
+    static const char * const fmt[16] = {
+        [0] = "dmov.l\tr%d,drl%d", [2] = "dmov.l\tr%d,drh%d",
+        [3] = "dmov.d\tr%d,drh%d", [4] = "mvtdc\tr%d,dcr%d",
+        [9] = "itod\tr%d,dr%d", [10] = "ftod\tr%d,dr%d",
+        [13] = "utod\tr%d,dr%d",
+    };
+
+    if (!fmt[a->op]) {
+        return false;
+    }
+    prt(fmt[a->op], a->rs, a->rd);
+    return true;
+}
+
+static bool trans_DMOV_from(DisasContext *ctx, arg_DMOV_from *a)
+{
+    static const char * const fmt[16] = {
+        [0] = "dmov.l\tdrl%d,r%d", [2] = "dmov.l\tdrh%d,r%d",
+        [4] = "mvfdc\tdcr%d,r%d",
+    };
+
+    if (!fmt[a->op]) {
+        return false;
+    }
+    prt(fmt[a->op], a->rs, a->rd);
+    return true;
+}
+
+static bool trans_DMOV_i(DisasContext *ctx, arg_DMOV_i *a)
+{
+    uint32_t imm = li(ctx, 0);
+
+    prt("dmov.%c\t#0x%08x,dr%c%d", a->op == 3 ? 'd' : 'l', imm,
+        a->op ? 'h' : 'l', a->rd);
+    return true;
+}
+
+static bool trans_DMOV_st(DisasContext *ctx, arg_DMOV_st *a)
+{
+    char dsp[8];
+
+    rx_index_addr(ctx, dsp, a->ld, RX_MEMORY_LONG);
+    prt("dmov.d\tdr%d,%s[r%d]", (li(ctx, 1) >> 4) & 15, dsp, a->rd);
+    return true;
+}
+
+static bool trans_DMOV_ld(DisasContext *ctx, arg_DMOV_ld *a)
+{
+    char dsp[8];
+
+    rx_index_addr(ctx, dsp, a->ld, RX_MEMORY_LONG);
+    prt("dmov.d\t%s[r%d],dr%d", dsp, a->rs, (li(ctx, 1) >> 4) & 15);
+    return true;
+}
+
+#define PRT_MULTI(name, mnemonic, reg)                                  \
+    static bool trans_##name(DisasContext *ctx, arg_##name *a)          \
+    {                                                                   \
+        prt(mnemonic "\t" reg "%d-" reg "%d", a->rs, a->rs + a->nm);    \
+        return true;                                                    \
+    }
+
+PRT_MULTI(DPUSHM_d, "dpushm.d", "dr")
+PRT_MULTI(DPOPM_d, "dpopm.d", "dr")
+PRT_MULTI(DPUSHM_l, "dpushm.l", "dcr")
+PRT_MULTI(DPOPM_l, "dpopm.l", "dcr")
+
+static bool trans_MVFDR(DisasContext *ctx, arg_MVFDR *a)
+{
+    if (li(ctx, 1) != 0x1b) {
+        return false;
+    }
+    prt("mvfdr");
+    return true;
+}
+
+static bool trans_INT_r(DisasContext *ctx, arg_INT_r *a)
+{
+    prt("int\tr%d", a->rs);
     return true;
 }
 

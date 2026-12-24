@@ -287,6 +287,7 @@ FTOI		1111 1100 1001 01.. .... ....		@b3_rd_ld_ul
 
 # INT #uimm8
 INT		0111 0101 0110 0000 imm:8
+INT_r		1111 1101 0111 0101 0001 rs:4 0000 0000
 
 # ITOF dsp[rs].ub, rd
 # ITOF rs, rd
@@ -300,9 +301,9 @@ JMP		0111 1111 0000 rs:4			&jreg
 JSR		0111 1111 0001 rs:4			&jreg
 
 # MACHI rs, rs2
-MACHI		1111 1101 0000 0100 rs:4 rs2:4
+MACHI		1111 1101 0000 a:1 100 rs:4 rs2:4
 # MACLO rs, rs2
-MACLO		1111 1101 0000 0101 rs:4 rs2:4
+MACLO		1111 1101 0000 a:1 101 rs:4 rs2:4
 
 # MAX #imm, rd
 MAX_ir		1111 1101 0111 ..00 0100 ....		@b3_rd_li
@@ -347,7 +348,10 @@ MOV_ir		1111 1011 rd:4 .. 10			imm=%b2_li_2
 # MOV.<bwl> #imm, [rd]
 MOV_im		1111 1000 rd:4 .. sz:2			dsp=0 imm=%b2_li_2
 # MOV.<bwl> #imm, dsp8[rd]
-MOV_im		1111 1001 rd:4 .. sz:2 dsp:8		imm=%b3_li_10
+{
+  DMOV_i	1111 1001 0000 0011 rd:4 00 op:2
+  MOV_im	1111 1001 rd:4 .. sz:2 dsp:8		imm=%b3_li_10
+}
 # MOV.<bwl> #imm, dsp16[rd]
 MOV_im		1111 1010 rd:4 .. sz:2 .... .... .... .... \
 		imm=%b4_li_18 dsp=%b4_dsp_16
@@ -373,10 +377,16 @@ MOV_mm		1101 ldd:2 lds:2 rs:4 rd:4		sz=1
 MOV_mm		1110 ldd:2 lds:2 rs:4 rd:4		sz=2
 # MOV.l rs, [rd+]
 # MOV.l rs, [-rd]
-MOV_rp		1111 1101 0010 0 ad:1 sz:2 rd:4 rs:4
+{
+  MOVCO		1111 1101 0010 0111 rd:4 rs:4
+  MOV_rp	1111 1101 0010 0 ad:1 sz:2 rd:4 rs:4
+}
 # MOV.l [rs+], rd
 # MOV.l [-rs], rd
-MOV_pr		1111 1101 0010 1 ad:1 sz:2 rd:4 rs:4
+{
+  MOVLI		1111 1101 0010 1111 rs:4 rd:4
+  MOV_pr	1111 1101 0010 1 ad:1 sz:2 rd:4 rs:4
+}
 
 # MOVU.<bw> dsp5[rs], rd
 MOVU_mr		1011 sz:1 ... . rs:3 . rd:3		dsp=%b2_dsp5_3
@@ -406,22 +416,20 @@ MUL_mr		0000 0110 ..00 11.. .... ....		@b3_rd_ld
 MUL_rrr		1111 1111 0011 .... .... ....		@b3_rd_rs_rs2
 
 # MULHI rs, rs2
-MULHI		1111 1101 0000 0000 rs:4 rs2:4
+MULHI		1111 1101 0000 a:1 000 rs:4 rs2:4
 # MULLO rs, rs2
-MULLO		1111 1101 0000 0001 rs:4 rs2:4
+MULLO		1111 1101 0000 a:1 001 rs:4 rs2:4
 
 # MVFACHI rd
-MVFACHI		1111 1101 0001 1111 0000 rd:4
+MVFAC		1111 1101 0001 111 nb:1 a:1 c:1 k:2 rd:4
 # MVFACMI rd
-MVFACMI		1111 1101 0001 1111 0010 rd:4
 
 # MVFC cr, rd
 MVFC		1111 1101 0110 1010 cr:4 rd:4
 
 # MVTACHI rs
-MVTACHI		1111 1101 0001 0111 0000 rs:4
+MVTAC		1111 1101 0001 0111 a:1 0 k:2 rs:4
 # MVTACLO rs
-MVTACLO		1111 1101 0001 0111 0001 rs:4
 
 # MVTC #imm, cr
 MVTC_i		1111 1101 0111 ..11 0000 cr:4		imm=%b3_li_10
@@ -429,7 +437,7 @@ MVTC_i		1111 1101 0111 ..11 0000 cr:4		imm=%b3_li_10
 MVTC_r		1111 1101 0110 1000 rs:4 cr:4
 
 # MVTIPL #imm
-MVTIPL		0111 0101 0111 0000 0000 imm:4
+MVTIPL		0111 0101 0111 0000 000 imm:5
 
 # NEG rd
 NEG_rr		0111 1110 0001 ....			@b2_rds
@@ -474,7 +482,7 @@ PUSHC		0111 1110 1100 cr:4
 PUSHM		0110 1110 rs:4 rs2:4
 
 # RACW #imm
-RACW		1111 1101 0001 1000 000 imm:1 0000
+RAC		1111 1101 0001 100 l:1 a:1 d:1 0 imm:1 0000
 
 # REVL rs,rd
 REVL		1111 1101 0110 0111 .... ....		@b3_rd_rs
@@ -619,3 +627,59 @@ XOR_ir		1111 1101 0111 ..00 1101 ....		@b3_rd_li
 XOR_mr		1111 1100 0011 01.. .... ....		@b3_rd_ld_ub
 # XOR dsp[rs], rd
 XOR_mr		0000 0110 ..10 00.. 0000 1101 .... ....	@b4_rd_ldmi
+
+#
+# RXv2, RXv3 and RXv3E
+#
+
+# BFMOV(Z) #slsb, #dlsb, #width, rs, rd (followed by a 16-bit immediate)
+BFMOV		1111 1100 0101 1110 rs:4 rd:4
+BFMOVZ		1111 1100 0101 1010 rs:4 rd:4
+
+FADD_rrr	1111 1111 1010 .... .... ....		@b3_rd_rs_rs2
+FMUL_rrr	1111 1111 1011 .... .... ....		@b3_rd_rs_rs2
+FSUB_rrr	1111 1111 1000 .... .... ....		@b3_rd_rs_rs2
+FSQRT		1111 1100 1010 00.. .... ....		@b3_rd_ld_ul
+FTOU		1111 1100 1010 01.. .... ....		@b3_rd_ld_ul
+UTOF		1111 1100 0101 01.. .... ....		@b3_rd_ld_ub
+UTOF		0000 0110 ..10 00.. 0001 0101 .... ....	@b4_rd_ldmi
+
+STZ_rr		1111 1100 0100 1011 .... ....		@b3_rd_rs
+STNZ_rr		1111 1100 0100 1111 .... ....		@b3_rd_rs
+XOR_rrr		1111 1111 0110 .... .... ....		@b3_rd_rs_rs2
+
+SAVE_i		1111 1101 0111 0110 1110 0000 imm:8
+SAVE_r		1111 1101 0111 0110 1100 rs:4 0000 0000
+RSTR_i		1111 1101 0111 0110 1111 0000 imm:8
+RSTR_r		1111 1101 0111 0110 1101 rs:4 0000 0000
+
+# DSP instructions with a second accumulator and more operand combinations
+MULLH		1111 1101 0000 a:1 010 rs:4 rs2:4
+EMULA		1111 1101 0000 a:1 011 rs:4 rs2:4
+MACLH		1111 1101 0000 a:1 110 rs:4 rs2:4
+EMACA		1111 1101 0000 a:1 111 rs:4 rs2:4
+MSBHI		1111 1101 0100 a:1 100 rs:4 rs2:4
+MSBLO		1111 1101 0100 a:1 101 rs:4 rs2:4
+MSBLH		1111 1101 0100 a:1 110 rs:4 rs2:4
+EMSBA		1111 1101 0100 a:1 111 rs:4 rs2:4
+
+# Protect Zone
+TRCALL		1111 1101 0111 0101 0000 0000 imm:8
+TRRTE		0111 1111 1001 0111
+TRMVTC_i	1111 1101 0111 ..11 0010 cr:4		imm=%b3_li_10
+TRMVTC_r	1111 1101 0101 1000 rs:4 cr:4
+TRMVFC		1111 1101 0101 1010 cr:4 rd:4
+
+# Double precision FPU
+# DOP and MVFDR: the translator reads the remaining 2 and 1 bytes, because
+# the variable width decoder cannot tell 76 90 .. from 75 90 ..
+DOP		0111 0110 1001 0000
+DMOV_to		1111 1101 0111 0111 1000 rs:4 rd:4 op:4
+DMOV_from	1111 1101 0111 0101 1000 rd:4 rs:4 op:4
+DMOV_st		1111 1100 0111 10 ld:2 rd:4 1000
+DMOV_ld		1111 1100 1100 10 ld:2 rs:4 1000
+DPUSHM_d	0111 0101 1011 0000 rs:4 nm:4
+DPUSHM_l	0111 0101 1010 0000 rs:4 nm:4
+DPOPM_d		0111 0101 1011 1000 rs:4 nm:4
+DPOPM_l		0111 0101 1010 1000 rs:4 nm:4
+MVFDR		0111 0101 1001 0000

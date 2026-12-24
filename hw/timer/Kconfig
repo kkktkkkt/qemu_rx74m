@@ -64,6 +64,9 @@ config RENESAS_TMR
 config RENESAS_CMT
     bool
 
+config RX74M_TIMER
+    bool
+
 config SSE_COUNTER
     bool
 

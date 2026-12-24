@@ -23,6 +23,10 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
 #include "fpu/softfloat.h"
+#include "qemu/int128.h"
+#include "qemu/log.h"
+#include "qemu/main-loop.h"
+#include "hw/core/irq.h"
 #include "tcg/debug-assert.h"
 
 static inline G_NORETURN
@@ -34,6 +38,9 @@ static void _set_psw(CPURXState *env, uint32_t psw, uint32_t rte)
     uint32_t prev_u;
     prev_u = env->psw_u;
     rx_cpu_unpack_psw(env, psw, rte);
+    if (rte) {
+        env->li = 0;
+    }
     if (prev_u != env->psw_u) {
         /* switch r0  */
         if (env->psw_u) {
@@ -78,6 +85,7 @@ static void update_fpsw(CPURXState *env, float32 ret, uintptr_t retaddr)
     env->psw_s = ret;
 
     xcpt = get_float_exception_flags(&env->fp_status);
+    set_float_exception_flags(0, &env->fp_status);
 
     /* Clear the cause entries */
     env->fpsw = FIELD_DP32(env->fpsw, FPSW, CAUSE, 0);
@@ -115,25 +123,29 @@ static void update_fpsw(CPURXState *env, float32 ret, uintptr_t retaddr)
         enable = FIELD_EX32(env->fpsw, FPSW, ENABLE);
         enable |= 1 << 5; /* CE always enabled */
         if (cause & enable) {
-            raise_exception(env, RX_EXCP_ACCESS, retaddr);
+            raise_exception(env, RX_EXCP_FPU, retaddr);
         }
     }
 }
 
+static const int roundmode[] = {
+    float_round_nearest_even,
+    float_round_to_zero,
+    float_round_up,
+    float_round_down,
+};
+
+/* Written value of FPSW or DPSW: cause flags can only be cleared. */
+static uint32_t fpsw_value(uint32_t old, uint32_t val)
+{
+    val &= old | ~R_FPSW_CAUSE_MASK;
+    val &= 0x7c007dff;
+    return FIELD_DP32(val, FPSW, FS, FIELD_EX32(val, FPSW, FLAGS) != 0);
+}
+
 void HELPER(set_fpsw)(CPURXState *env, uint32_t val)
 {
-    static const int roundmode[] = {
-        float_round_nearest_even,
-        float_round_to_zero,
-        float_round_up,
-        float_round_down,
-    };
-    uint32_t fpsw = env->fpsw;
-    fpsw |= 0x7fffff03;
-    val &= ~0x80000000;
-    fpsw &= val;
-    FIELD_DP32(fpsw, FPSW, FS, FIELD_EX32(fpsw, FPSW, FLAGS) != 0);
-    env->fpsw = fpsw;
+    env->fpsw = fpsw_value(env->fpsw, val);
     set_float_rounding_mode(roundmode[FIELD_EX32(env->fpsw, FPSW, RM)],
                             &env->fp_status);
 }
@@ -177,6 +189,7 @@ uint32_t HELPER(ftoi)(CPURXState *env, float32 t0)
     uint32_t ret;
     ret = float32_to_int32_round_to_zero(t0, &env->fp_status);
     update_fpsw(env, ret, GETPC());
+    env->psw_z = ret;
     return ret;
 }
 
@@ -184,6 +197,32 @@ uint32_t HELPER(round)(CPURXState *env, float32 t0)
 {
     uint32_t ret;
     ret = float32_to_int32(t0, &env->fp_status);
+    update_fpsw(env, ret, GETPC());
+    env->psw_z = ret;
+    return ret;
+}
+
+uint32_t HELPER(ftou)(CPURXState *env, float32 t0)
+{
+    uint32_t ret;
+    ret = float32_to_uint32_round_to_zero(t0, &env->fp_status);
+    update_fpsw(env, ret, GETPC());
+    env->psw_z = ret;
+    return ret;
+}
+
+float32 HELPER(utof)(CPURXState *env, uint32_t t0)
+{
+    float32 ret;
+    ret = uint32_to_float32(t0, &env->fp_status);
+    update_fpsw(env, ret, GETPC());
+    return ret;
+}
+
+float32 HELPER(fsqrt)(CPURXState *env, float32 t0)
+{
+    float32 ret;
+    ret = float32_sqrt(t0, &env->fp_status);
     update_fpsw(env, ret, GETPC());
     return ret;
 }
@@ -216,12 +255,6 @@ void HELPER(scmpu)(CPURXState *env)
 }
 
 static uint32_t (* const cpu_ldufn[])(CPUArchState *env,
-                                     abi_ptr ptr,
-                                     uintptr_t retaddr) = {
-    cpu_ldub_data_ra, cpu_lduw_le_data_ra, cpu_ldl_le_data_ra,
-};
-
-static uint32_t (* const cpu_ldfn[])(CPUArchState *env,
                                      abi_ptr ptr,
                                      uintptr_t retaddr) = {
     cpu_ldub_data_ra, cpu_lduw_le_data_ra, cpu_ldl_le_data_ra,
@@ -297,8 +330,9 @@ void HELPER(suntil)(CPURXState *env, uint32_t sz)
             break;
         }
     } while (env->regs[3] != 0);
-    env->psw_z = tmp - env->regs[2];
-    env->psw_c = (tmp <= env->regs[2]);
+    env->psw_s = env->psw_z = tmp - env->regs[2];
+    env->psw_o = (tmp ^ env->regs[2]) & (tmp ^ env->psw_s);
+    env->psw_c = (tmp >= env->regs[2]);
 }
 
 void HELPER(swhile)(CPURXState *env, uint32_t sz)
@@ -316,67 +350,66 @@ void HELPER(swhile)(CPURXState *env, uint32_t sz)
             break;
         }
     } while (env->regs[3] != 0);
-    env->psw_z = env->regs[3];
-    env->psw_c = (tmp <= env->regs[2]);
+    env->psw_s = env->psw_z = tmp - env->regs[2];
+    env->psw_o = (tmp ^ env->regs[2]) & (tmp ^ env->psw_s);
+    env->psw_c = (tmp >= env->regs[2]);
 }
 
 /* accumulator operations */
 void HELPER(rmpa)(CPURXState *env, uint32_t sz)
 {
-    uint64_t result_l, prev;
+    /* R6:R5:R4 is one signed 96-bit accumulator, held here in 128 bits. */
+    Int128 result = int128_make128(((uint64_t)env->regs[5] << 32) |
+                                   env->regs[4],
+                                   (int32_t)env->regs[6]);
+    int bits = 8 << sz;
     int32_t result_h;
-    int64_t tmp0, tmp1;
 
     if (env->regs[3] == 0) {
         return;
     }
-    result_l = env->regs[5];
-    result_l <<= 32;
-    result_l |= env->regs[4];
-    result_h = env->regs[6];
-    env->psw_o = 0;
 
     while (env->regs[3] != 0) {
-        tmp0 = cpu_ldfn[sz](env, env->regs[1], GETPC());
-        tmp1 = cpu_ldfn[sz](env, env->regs[2], GETPC());
-        tmp0 *= tmp1;
-        prev = result_l;
-        result_l += tmp0;
-        /* carry / bollow */
-        if (tmp0 < 0) {
-            if (prev > result_l) {
-                result_h--;
-            }
-        } else {
-            if (prev < result_l) {
-                result_h++;
-            }
-        }
+        int64_t tmp0 = sextract32(cpu_ldufn[sz](env, env->regs[1], GETPC()),
+                                  0, bits);
+        int64_t tmp1 = sextract32(cpu_ldufn[sz](env, env->regs[2], GETPC()),
+                                  0, bits);
 
+        result = int128_add(result, int128_makes64(tmp0 * tmp1));
+        env->regs[4] = int128_getlo(result);
+        env->regs[5] = int128_getlo(result) >> 32;
+        env->regs[6] = int128_gethi(result);
         env->regs[1] += 1 << sz;
         env->regs[2] += 1 << sz;
+        env->regs[3]--;
     }
+    result_h = env->regs[6];
     env->psw_s = result_h;
     env->psw_o = (result_h != 0 && result_h != -1) << 31;
-    env->regs[6] = result_h;
-    env->regs[5] = result_l >> 32;
-    env->regs[4] = result_l & 0xffffffff;
 }
 
-void HELPER(racw)(CPURXState *env, uint32_t imm)
+/* RACW, RACL, RDACW, RDACL. ctl: shift[1:0], accumulator b2, long b3, RD b4 */
+void HELPER(rac)(CPURXState *env, uint32_t ctl)
 {
-    int64_t acc;
-    acc = env->acc;
-    acc <<= (imm + 1);
-    acc += 0x0000000080000000LL;
-    if (acc > 0x00007fff00000000LL) {
-        acc = 0x00007fff00000000LL;
-    } else if (acc < -0x800000000000LL) {
-        acc = -0x800000000000LL;
-    } else {
-        acc &= 0xffffffff00000000LL;
+    int a = extract32(ctl, 2, 1);
+    int64_t max = (ctl & 8) ? 0x7fffffff00000000LL : 0x00007fff00000000LL;
+    int64_t min = (ctl & 8) ? INT64_MIN : -0x800000000000LL;
+    int64_t gu = env->v3e ? env->acc_gu[a] : (int64_t)env->acc[a] >> 63;
+    Int128 tmp = int128_lshift(int128_make128(env->acc[a], gu), ctl & 3);
+    int64_t ret;
+
+    if (!(ctl & 16)) {
+        tmp = int128_add(tmp, int128_make64(0x80000000));
     }
-    env->acc = acc;
+    if (int128_gt(tmp, int128_makes64(max))) {
+        ret = max;
+    } else if (int128_lt(tmp, int128_makes64(min))) {
+        ret = min;
+    } else {
+        ret = int128_getlo(tmp) & 0xffffffff00000000ULL;
+    }
+    env->acc[a] = ret;
+    env->acc_gu[a] = ret >> 63;
 }
 
 void HELPER(satr)(CPURXState *env)
@@ -440,6 +473,11 @@ G_NORETURN void HELPER(raise_access_fault)(CPURXState *env)
     raise_exception(env, RX_EXCP_ACCESS, GETPC());
 }
 
+G_NORETURN void HELPER(raise_address_error)(CPURXState *env)
+{
+    raise_exception(env, RX_EXCP_ADDRESS, GETPC());
+}
+
 G_NORETURN void HELPER(raise_illegal_instruction)(CPURXState *env)
 {
     raise_exception(env, RX_EXCP_ILLEGAL_INSTRUCTION, GETPC());
@@ -458,4 +496,376 @@ G_NORETURN void HELPER(wait)(CPURXState *env)
 G_NORETURN void HELPER(trap)(CPURXState *env, uint32_t vec)
 {
     raise_exception(env, RX_EXCP_TRAP_BASE + vec, 0);
+}
+
+/* INT in user mode: IVC.UIR may restrict it. PC is the next instruction. */
+void HELPER(check_int)(CPURXState *env, uint32_t vec, uint32_t is_reg)
+{
+    if (FIELD_EX32(env->ivc[env->wid], IVC, UIR) == 1 &&
+        (is_reg || vec > 15)) {
+        raise_exception(env, RX_EXCP_PRIVILEGE_VIOLATION, GETPC());
+    }
+}
+
+/* Protect Zone */
+G_NORETURN void HELPER(trcall)(CPURXState *env, uint32_t vec)
+{
+    raise_exception(env, RX_EXCP_TRCALL_BASE + vec, 0);
+}
+
+void HELPER(trrte)(CPURXState *env)
+{
+    uint32_t sp = env->regs[0];
+    uint32_t pc = cpu_ldl_le_data_ra(env, sp, GETPC());
+    uint32_t psw = cpu_ldl_le_data_ra(env, sp + 4, GETPC());
+
+    if (env->psw_u) {
+        env->usp = sp + 8;
+    } else {
+        env->isp = sp + 8;
+    }
+    rx_cpu_switch_world(env, env->bwid);
+    rx_cpu_unpack_psw(env, psw, 1);
+    env->regs[0] = env->psw_u ? env->usp : env->isp;
+    env->bwid = env->bitw = env->bwi = 0;
+    env->li = 0;
+    env->pc = pc;
+}
+
+/* The control registers banked by world, and those only TRMVxC can reach */
+static uint32_t *trcr_ptr(CPURXState *env, uint32_t cr)
+{
+    uint32_t world = env->bwid;
+    RXWorldRegs *bank = &env->world_regs[world];
+    bool active = world == env->wid;
+
+    switch (cr) {
+    case 5:
+        return &env->ivc[world];
+    case 8:
+        return active ? &env->bpsw : &bank->bpsw;
+    case 9:
+        return active ? &env->bpc : &bank->bpc;
+    case 10:
+        if (!active) {
+            return &bank->isp;
+        }
+        return env->psw_u ? &env->isp : &env->regs[0];
+    case 12:
+        return active ? &env->intb : &bank->intb;
+    case 13:
+        return active ? &env->extb : &bank->extb;
+    case 14:
+        return &env->trctb;
+    case 15:
+        return &env->wintb;
+    default:
+        return NULL;
+    }
+}
+
+static uint32_t ivc_mask(uint32_t world)
+{
+    uint32_t mask = R_IVC_BWINM_MASK | R_IVC_UIR_MASK;
+
+    if (world == RX_WORLD_ROOT) {
+        mask |= R_IVC_NSIC_MASK | R_IVC_EXCSE_MASK;
+    }
+    return mask;
+}
+
+void HELPER(trmvtc)(CPURXState *env, uint32_t val, uint32_t cr)
+{
+    uint32_t *reg = trcr_ptr(env, cr);
+
+    if (!reg) {
+        qemu_log_mask(LOG_GUEST_ERROR, "TRMVTC to reserved register %d\n", cr);
+        return;
+    }
+    if (cr == 5) {
+        val &= ivc_mask(env->bwid);
+    } else if (cr == 8 && env->bwid == RX_WORLD_NONSECURE) {
+        val &= ~(1u << 28);
+    }
+    *reg = val;
+}
+
+uint32_t HELPER(trmvfc)(CPURXState *env, uint32_t cr)
+{
+    uint32_t *reg = trcr_ptr(env, cr);
+
+    if (!reg) {
+        qemu_log_mask(LOG_GUEST_ERROR, "TRMVFC of reserved register %d\n", cr);
+        return 0;
+    }
+    return *reg;
+}
+
+/* MVTC/POPC to IVC, WPRI and WID, in supervisor mode */
+void HELPER(mvtc_pz)(CPURXState *env, uint32_t val, uint32_t cr)
+{
+    switch (cr) {
+    case 5:
+        if (env->wid == RX_WORLD_ROOT) {
+            env->ivc[RX_WORLD_ROOT] = val & ivc_mask(RX_WORLD_ROOT);
+        }
+        break;
+    case 14:
+        if (env->wid != RX_WORLD_NONSECURE) {
+            env->wpri = val & 0x1f000000;
+        }
+        break;
+    case 15:
+        if (env->wid == RX_WORLD_ROOT) {
+            uint32_t bwid = FIELD_EX32(val, WID, BWID);
+
+            if (bwid >= RX_NUM_WORLDS) {
+                qemu_log_mask(LOG_GUEST_ERROR, "WID.BWID = 3 is prohibited\n");
+            } else {
+                env->bwid = bwid;
+            }
+        }
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+uint32_t HELPER(mvfc_pz)(CPURXState *env, uint32_t cr)
+{
+    uint32_t ret = 0;
+
+    switch (cr) {
+    case 5:
+        return env->ivc[env->wid];
+    case 14:
+        return env->wid == RX_WORLD_NONSECURE ? 0 : env->wpri;
+    case 15:
+        ret = FIELD_DP32(ret, WID, WID, env->wid);
+        ret = FIELD_DP32(ret, WID, BITW, env->bitw);
+        ret = FIELD_DP32(ret, WID, BWI, env->bwi);
+        if (env->wid == RX_WORLD_ROOT) {
+            ret = FIELD_DP32(ret, WID, BWID, env->bwid);
+        }
+        return ret;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/* Register banks */
+static RXSaveBank *save_bank(CPURXState *env, uint32_t num)
+{
+    if (num >= NUM_SAVE_BANKS) {
+        qemu_log_mask(LOG_GUEST_ERROR, "SAVE/RSTR bank %u does not exist\n",
+                      num);
+    }
+    return &env->save_bank[env->wid][num % NUM_SAVE_BANKS];
+}
+
+void HELPER(save)(CPURXState *env, uint32_t num)
+{
+    RXSaveBank *b = save_bank(env, num);
+
+    memcpy(b->regs, &env->regs[1], sizeof(b->regs));
+    b->usp = env->psw_u ? env->regs[0] : env->usp;
+    b->fpsw = env->fpsw;
+    memcpy(b->acc, env->acc, sizeof(b->acc));
+    memcpy(b->acc_gu, env->acc_gu, sizeof(b->acc_gu));
+}
+
+void HELPER(rstr)(CPURXState *env, uint32_t num)
+{
+    RXSaveBank *b = save_bank(env, num);
+
+    memcpy(&env->regs[1], b->regs, sizeof(b->regs));
+    if (env->psw_u) {
+        env->regs[0] = b->usp;
+    } else {
+        env->usp = b->usp;
+    }
+    env->fpsw = b->fpsw;
+    set_float_rounding_mode(roundmode[FIELD_EX32(env->fpsw, FPSW, RM)],
+                            &env->fp_status);
+    memcpy(env->acc, b->acc, sizeof(b->acc));
+    memcpy(env->acc_gu, b->acc_gu, sizeof(b->acc_gu));
+}
+
+/* Double precision FPU */
+#define DPSW   0
+#define DCMR   1
+#define DECNT  2
+#define DEPC   3
+#define DPSW_DFX (1u << 30)
+
+static bool dfpu_holds_exception(CPURXState *env)
+{
+    return (env->dcr[DECNT] & R_DECNT_EHM_MASK) &&
+           (env->dcr[DECNT] & R_DECNT_EHS_MASK);
+}
+
+static void dfpu_update_irq(CPURXState *env)
+{
+    BQL_LOCK_GUARD();
+    qemu_set_irq(env->dfpu_irq, dfpu_holds_exception(env));
+}
+
+static void update_dpsw(CPURXState *env)
+{
+    int xcpt = get_float_exception_flags(&env->dfp_status);
+    uint32_t dpsw = env->dcr[DPSW];
+    uint32_t cause = 0, enable;
+
+    set_float_exception_flags(0, &env->dfp_status);
+    if (dfpu_holds_exception(env)) {
+        return;
+    }
+    cause |= xcpt & float_flag_invalid ? 1 << 0 : 0;
+    cause |= xcpt & float_flag_overflow ? 1 << 1 : 0;
+    cause |= xcpt & float_flag_divbyzero ? 1 << 2 : 0;
+    cause |= xcpt & float_flag_underflow ? 1 << 3 : 0;
+    cause |= xcpt & float_flag_inexact ? 1 << 4 : 0;
+    enable = FIELD_EX32(dpsw, FPSW, ENABLE);
+    /* DFj accumulates only while DEj is 0. */
+    dpsw |= (cause & ~enable) << 26;
+    enable &= cause;
+    if ((xcpt & (float_flag_input_denormal_flushed
+                 | float_flag_output_denormal_flushed))
+        && !FIELD_EX32(dpsw, FPSW, DN)) {
+        cause |= 1 << 5;
+    }
+    dpsw = FIELD_DP32(dpsw, FPSW, CAUSE, cause);
+    dpsw = FIELD_DP32(dpsw, FPSW, FS, FIELD_EX32(dpsw, FPSW, FLAGS) != 0);
+    env->dcr[DPSW] = dpsw;
+
+    if (enable) {
+        env->dcr[DEPC] = env->dfpu_pc;
+        if (env->dcr[DECNT] & R_DECNT_EHM_MASK) {
+            env->dcr[DECNT] |= R_DECNT_EHS_MASK;
+            dfpu_update_irq(env);
+        }
+    }
+}
+
+void HELPER(mvtdc)(CPURXState *env, uint32_t val, uint32_t dcr)
+{
+    switch (dcr) {
+    case DPSW:
+        env->dcr[DPSW] = fpsw_value(env->dcr[DPSW], val);
+        set_float_rounding_mode(roundmode[FIELD_EX32(val, FPSW, RM)],
+                                &env->dfp_status);
+        break;
+    case DCMR:
+        env->dcr[DCMR] = val & 1;
+        break;
+    case DECNT:
+        env->dcr[DECNT] = val & (R_DECNT_EHM_MASK | R_DECNT_EHS_MASK);
+        dfpu_update_irq(env);
+        break;
+    default: /* DEPC is read only */
+        break;
+    }
+}
+
+enum { DOP_ADD = 0, DOP_SUB = 1, DOP_MUL = 2, DOP_DIV = 5 };
+
+/* dest = src2 op src */
+uint64_t HELPER(dop)(CPURXState *env, uint64_t src2, uint64_t src, uint32_t op)
+{
+    uint64_t ret;
+
+    switch (op) {
+    case DOP_ADD:
+        ret = float64_add(src2, src, &env->dfp_status);
+        break;
+    case DOP_SUB:
+        ret = float64_sub(src2, src, &env->dfp_status);
+        break;
+    case DOP_MUL:
+        ret = float64_mul(src2, src, &env->dfp_status);
+        break;
+    case DOP_DIV:
+        ret = float64_div(src2, src, &env->dfp_status);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    update_dpsw(env);
+    return ret;
+}
+
+void HELPER(dcmp)(CPURXState *env, uint64_t src2, uint64_t src, uint32_t cm)
+{
+    FloatRelation rel = float64_compare_quiet(src2, src, &env->dfp_status);
+    bool res;
+
+    switch (cm) {
+    case 1: /* UN */
+        res = rel == float_relation_unordered;
+        break;
+    case 2: /* EQ */
+        res = rel == float_relation_equal;
+        break;
+    case 4: /* LT */
+        res = rel == float_relation_less;
+        break;
+    default: /* LE */
+        res = rel == float_relation_less || rel == float_relation_equal;
+        break;
+    }
+    if (rel == float_relation_unordered && (cm == 4 || cm == 6)) {
+        float_raise(float_flag_invalid, &env->dfp_status);
+    }
+    env->dcr[DCMR] = res;
+    update_dpsw(env);
+}
+
+/* The one operand conversions: op is bits 3-0 of the last opcode byte */
+uint64_t HELPER(dconv)(CPURXState *env, uint64_t src, uint32_t op)
+{
+    float_status *s = &env->dfp_status;
+    uint64_t ret;
+
+    switch (op) {
+    case 0x0:
+        ret = float64_sqrt(src, s);
+        break;
+    case 0x8:
+        ret = (uint32_t)float64_to_int32_round_to_zero(src, s);
+        break;
+    case 0x9:
+        ret = float64_to_uint32_round_to_zero(src, s);
+        break;
+    case 0xc:
+        ret = float64_to_float32(src, s);
+        break;
+    case 0xd:
+        ret = (uint32_t)float64_to_int32(src, s);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    update_dpsw(env);
+    return ret;
+}
+
+/* ITOD, FTOD, UTOD: op is bits 3-0 of the last opcode byte */
+uint64_t HELPER(todouble)(CPURXState *env, uint32_t src, uint32_t op)
+{
+    float_status *s = &env->dfp_status;
+    uint64_t ret;
+
+    switch (op) {
+    case 0x9:
+        ret = int32_to_float64(src, s);
+        break;
+    case 0xa:
+        ret = float32_to_float64(src, s);
+        break;
+    default:
+        ret = uint32_to_float64(src, s);
+        break;
+    }
+    update_dpsw(env);
+    return ret;
 }
