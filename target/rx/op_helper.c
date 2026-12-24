@@ -68,64 +68,76 @@ uint32_t HELPER(pack_psw)(CPURXState *env)
     return rx_cpu_pack_psw(env);
 }
 
-#define SET_FPSW(b)                                             \
-    do {                                                        \
-        env->fpsw = FIELD_DP32(env->fpsw, FPSW, C ## b, 1);     \
-        if (!FIELD_EX32(env->fpsw, FPSW, E ## b)) {             \
-            env->fpsw = FIELD_DP32(env->fpsw, FPSW, F ## b, 1); \
-        }                                                       \
-    } while (0)
+/* Cause bits, in FPSW and DPSW. CE is above the bits of the enables. */
+#define CAUSE_V  (1 << 0)
+#define CAUSE_O  (1 << 1)
+#define CAUSE_Z  (1 << 2)
+#define CAUSE_U  (1 << 3)
+#define CAUSE_X  (1 << 4)
+#define CAUSE_E  (1 << 5)
+
+/*
+ * Record the result of an operation in FPSW or DPSW. Returns true if it
+ * raises an exception, and then the destination has to stay unchanged.
+ */
+static bool fp_record(float_status *status, uint32_t *reg)
+{
+    int xcpt = get_float_exception_flags(status);
+    uint32_t enable = FIELD_EX32(*reg, FPSW, ENABLE);
+    uint32_t cause = 0;
+
+    set_float_exception_flags(0, status);
+    if (xcpt & float_flag_invalid) {
+        cause |= CAUSE_V;
+    }
+    if (xcpt & float_flag_divbyzero) {
+        cause |= CAUSE_Z;
+    }
+    if (xcpt & (float_flag_input_denormal_flushed |
+                float_flag_output_denormal_flushed) &&
+        !FIELD_EX32(*reg, FPSW, DN)) {
+        cause |= CAUSE_E;
+    }
+    if (xcpt & (float_flag_underflow | float_flag_output_denormal_flushed)) {
+        /* An underflow is not inexact. */
+        cause |= CAUSE_U;
+    } else if (xcpt & float_flag_overflow) {
+        /* Inexact as well, unless the overflow exception is enabled */
+        cause |= CAUSE_O;
+        if (!(enable & CAUSE_O)) {
+            cause |= CAUSE_X;
+        }
+    } else if (xcpt & float_flag_inexact) {
+        cause |= CAUSE_X;
+    }
+
+    *reg = FIELD_DP32(*reg, FPSW, CAUSE, cause);
+    /* The flags accumulate only what is not enabled as an exception. */
+    *reg |= (cause & ~enable & 0x1f) << R_FPSW_FV_SHIFT;
+    *reg = FIELD_DP32(*reg, FPSW, FS, FIELD_EX32(*reg, FPSW, FLAGS) != 0);
+    /* The unimplemented processing exception (CE) is always enabled. */
+    return cause & (enable | CAUSE_E);
+}
 
 /* fp operations */
 static void update_fpsw(CPURXState *env, float32 ret, uintptr_t retaddr)
 {
-    int xcpt, cause, enable;
-
+    if (fp_record(&env->fp_status, &env->fpsw)) {
+        raise_exception(env, RX_EXCP_FPU, retaddr);
+    }
     env->psw_z = ret & ~(1 << 31); /* mask sign bit */
     env->psw_s = ret;
+}
 
-    xcpt = get_float_exception_flags(&env->fp_status);
-    set_float_exception_flags(0, &env->fp_status);
+/* The result of a conversion of NaN to an integer depends on its sign. */
+static uint32_t nan_to_int(bool neg)
+{
+    return neg ? INT32_MIN : INT32_MAX;
+}
 
-    /* Clear the cause entries */
-    env->fpsw = FIELD_DP32(env->fpsw, FPSW, CAUSE, 0);
-
-    /* set FPSW */
-    if (unlikely(xcpt)) {
-        if (xcpt & float_flag_invalid) {
-            SET_FPSW(V);
-        }
-        if (xcpt & float_flag_divbyzero) {
-            SET_FPSW(Z);
-        }
-        if (xcpt & float_flag_overflow) {
-            SET_FPSW(O);
-        }
-        if (xcpt & float_flag_underflow) {
-            SET_FPSW(U);
-        }
-        if (xcpt & float_flag_inexact) {
-            SET_FPSW(X);
-        }
-        if ((xcpt & (float_flag_input_denormal_flushed
-                     | float_flag_output_denormal_flushed))
-            && !FIELD_EX32(env->fpsw, FPSW, DN)) {
-            env->fpsw = FIELD_DP32(env->fpsw, FPSW, CE, 1);
-        }
-
-        /* update FPSW_FLAG_S */
-        if (FIELD_EX32(env->fpsw, FPSW, FLAGS) != 0) {
-            env->fpsw = FIELD_DP32(env->fpsw, FPSW, FS, 1);
-        }
-
-        /* Generate an exception if enabled */
-        cause = FIELD_EX32(env->fpsw, FPSW, CAUSE);
-        enable = FIELD_EX32(env->fpsw, FPSW, ENABLE);
-        enable |= 1 << 5; /* CE always enabled */
-        if (cause & enable) {
-            raise_exception(env, RX_EXCP_FPU, retaddr);
-        }
-    }
+static uint32_t nan_to_uint(bool neg)
+{
+    return neg ? 0 : UINT32_MAX;
 }
 
 static const int roundmode[] = {
@@ -167,7 +179,7 @@ FLOATOP(fdiv, float32_div)
 void HELPER(fcmp)(CPURXState *env, float32 t0, float32 t1)
 {
     int st;
-    st = float32_compare(t0, t1, &env->fp_status);
+    st = float32_compare_quiet(t0, t1, &env->fp_status);
     update_fpsw(env, 0, GETPC());
     env->psw_z = 1;
     env->psw_s = env->psw_o = 0;
@@ -188,6 +200,9 @@ uint32_t HELPER(ftoi)(CPURXState *env, float32 t0)
 {
     uint32_t ret;
     ret = float32_to_int32_round_to_zero(t0, &env->fp_status);
+    if (float32_is_any_nan(t0)) {
+        ret = nan_to_int(float32_is_neg(t0));
+    }
     update_fpsw(env, ret, GETPC());
     env->psw_z = ret;
     return ret;
@@ -197,6 +212,9 @@ uint32_t HELPER(round)(CPURXState *env, float32 t0)
 {
     uint32_t ret;
     ret = float32_to_int32(t0, &env->fp_status);
+    if (float32_is_any_nan(t0)) {
+        ret = nan_to_int(float32_is_neg(t0));
+    }
     update_fpsw(env, ret, GETPC());
     env->psw_z = ret;
     return ret;
@@ -206,6 +224,9 @@ uint32_t HELPER(ftou)(CPURXState *env, float32 t0)
 {
     uint32_t ret;
     ret = float32_to_uint32_round_to_zero(t0, &env->fp_status);
+    if (float32_is_any_nan(t0)) {
+        ret = nan_to_uint(float32_is_neg(t0));
+    }
     update_fpsw(env, ret, GETPC());
     env->psw_z = ret;
     return ret;
@@ -235,23 +256,35 @@ float32 HELPER(itof)(CPURXState *env, uint32_t t0)
     return ret;
 }
 
-/* string operations */
-void HELPER(scmpu)(CPURXState *env)
+/*
+ * String operations and RMPA. R1-R3 (and R4-R6) always describe the rest of
+ * the work, so an interrupt can be accepted in the middle. Each helper does
+ * at most STRING_CHUNK elements; it returns 0 if the instruction has to be
+ * executed again.
+ */
+#define STRING_CHUNK 4
+
+uint32_t HELPER(scmpu)(CPURXState *env)
 {
     uint8_t tmp0, tmp1;
+    int n = STRING_CHUNK;
+
     if (env->regs[3] == 0) {
-        return;
+        return 1;
     }
     do {
-        tmp0 = cpu_ldub_data_ra(env, env->regs[1]++, GETPC());
-        tmp1 = cpu_ldub_data_ra(env, env->regs[2]++, GETPC());
-        env->regs[3]--;
-        if (tmp0 != tmp1 || tmp0 == '\0') {
-            break;
+        if (n-- == 0) {
+            return 0;
         }
-    } while (env->regs[3] != 0);
+        tmp0 = cpu_ldub_data_ra(env, env->regs[1], GETPC());
+        tmp1 = cpu_ldub_data_ra(env, env->regs[2], GETPC());
+        env->regs[1]++;
+        env->regs[2]++;
+        env->regs[3]--;
+    } while (tmp0 == tmp1 && tmp0 != '\0' && env->regs[3] != 0);
     env->psw_z = tmp0 - tmp1;
     env->psw_c = (tmp0 >= tmp1);
+    return 1;
 }
 
 static uint32_t (* const cpu_ldufn[])(CPUArchState *env,
@@ -267,109 +300,101 @@ static void (* const cpu_stfn[])(CPUArchState *env,
     cpu_stb_data_ra, cpu_stw_le_data_ra, cpu_stl_le_data_ra,
 };
 
-void HELPER(sstr)(CPURXState *env, uint32_t sz)
+uint32_t HELPER(sstr)(CPURXState *env, uint32_t sz)
 {
     tcg_debug_assert(sz < 3);
-    while (env->regs[3] != 0) {
+    for (int n = 0; n < STRING_CHUNK && env->regs[3] != 0; n++) {
         cpu_stfn[sz](env, env->regs[1], env->regs[2], GETPC());
         env->regs[1] += 1 << sz;
         env->regs[3]--;
     }
+    return env->regs[3] == 0;
 }
 
 #define OP_SMOVU 1
 #define OP_SMOVF 0
 #define OP_SMOVB 2
 
-static void smov(uint32_t mode, CPURXState *env)
+static uint32_t smov(uint32_t mode, CPURXState *env, uintptr_t ra)
 {
-    uint8_t tmp;
-    int dir;
+    int dir = (mode & OP_SMOVB) ? -1 : 1;
 
-    dir = (mode & OP_SMOVB) ? -1 : 1;
-    while (env->regs[3] != 0) {
-        tmp = cpu_ldub_data_ra(env, env->regs[2], GETPC());
-        cpu_stb_data_ra(env, env->regs[1], tmp, GETPC());
+    for (int n = 0; n < STRING_CHUNK && env->regs[3] != 0; n++) {
+        uint8_t tmp = cpu_ldub_data_ra(env, env->regs[2], ra);
+
+        cpu_stb_data_ra(env, env->regs[1], tmp, ra);
         env->regs[1] += dir;
         env->regs[2] += dir;
         env->regs[3]--;
         if ((mode & OP_SMOVU) && tmp == 0) {
-            break;
+            return 1;
         }
     }
+    return env->regs[3] == 0;
 }
 
-void HELPER(smovu)(CPURXState *env)
+uint32_t HELPER(smovu)(CPURXState *env)
 {
-    smov(OP_SMOVU, env);
+    return smov(OP_SMOVU, env, GETPC());
 }
 
-void HELPER(smovf)(CPURXState *env)
+uint32_t HELPER(smovf)(CPURXState *env)
 {
-    smov(OP_SMOVF, env);
+    return smov(OP_SMOVF, env, GETPC());
 }
 
-void HELPER(smovb)(CPURXState *env)
+uint32_t HELPER(smovb)(CPURXState *env)
 {
-    smov(OP_SMOVB, env);
+    return smov(OP_SMOVB, env, GETPC());
 }
 
-
-void HELPER(suntil)(CPURXState *env, uint32_t sz)
+/* Search R1[] until (or while) it equals R2. S and O do not change. */
+static uint32_t string_search(CPURXState *env, uint32_t sz, bool until,
+                              uintptr_t ra)
 {
     uint32_t tmp;
+    int n = STRING_CHUNK;
+
     tcg_debug_assert(sz < 3);
     if (env->regs[3] == 0) {
-        return;
+        return 1;
     }
     do {
-        tmp = cpu_ldufn[sz](env, env->regs[1], GETPC());
+        if (n-- == 0) {
+            return 0;
+        }
+        tmp = cpu_ldufn[sz](env, env->regs[1], ra);
         env->regs[1] += 1 << sz;
         env->regs[3]--;
-        if (tmp == env->regs[2]) {
-            break;
-        }
-    } while (env->regs[3] != 0);
-    env->psw_s = env->psw_z = tmp - env->regs[2];
-    env->psw_o = (tmp ^ env->regs[2]) & (tmp ^ env->psw_s);
+    } while ((tmp == env->regs[2]) != until && env->regs[3] != 0);
+    env->psw_z = tmp - env->regs[2];
     env->psw_c = (tmp >= env->regs[2]);
+    return 1;
 }
 
-void HELPER(swhile)(CPURXState *env, uint32_t sz)
+uint32_t HELPER(suntil)(CPURXState *env, uint32_t sz)
 {
-    uint32_t tmp;
-    tcg_debug_assert(sz < 3);
-    if (env->regs[3] == 0) {
-        return;
-    }
-    do {
-        tmp = cpu_ldufn[sz](env, env->regs[1], GETPC());
-        env->regs[1] += 1 << sz;
-        env->regs[3]--;
-        if (tmp != env->regs[2]) {
-            break;
-        }
-    } while (env->regs[3] != 0);
-    env->psw_s = env->psw_z = tmp - env->regs[2];
-    env->psw_o = (tmp ^ env->regs[2]) & (tmp ^ env->psw_s);
-    env->psw_c = (tmp >= env->regs[2]);
+    return string_search(env, sz, true, GETPC());
+}
+
+uint32_t HELPER(swhile)(CPURXState *env, uint32_t sz)
+{
+    return string_search(env, sz, false, GETPC());
 }
 
 /* accumulator operations */
-void HELPER(rmpa)(CPURXState *env, uint32_t sz)
+uint32_t HELPER(rmpa)(CPURXState *env, uint32_t sz)
 {
     /* R6:R5:R4 is one signed 96-bit accumulator, held here in 128 bits. */
     Int128 result = int128_make128(((uint64_t)env->regs[5] << 32) |
                                    env->regs[4],
                                    (int32_t)env->regs[6]);
     int bits = 8 << sz;
-    int32_t result_h;
 
     if (env->regs[3] == 0) {
-        return;
+        return 1;
     }
-
-    while (env->regs[3] != 0) {
+    for (int n = 0; n < STRING_CHUNK && env->regs[3] != 0; n++) {
         int64_t tmp0 = sextract32(cpu_ldufn[sz](env, env->regs[1], GETPC()),
                                   0, bits);
         int64_t tmp1 = sextract32(cpu_ldufn[sz](env, env->regs[2], GETPC()),
@@ -383,9 +408,14 @@ void HELPER(rmpa)(CPURXState *env, uint32_t sz)
         env->regs[2] += 1 << sz;
         env->regs[3]--;
     }
-    result_h = env->regs[6];
-    env->psw_s = result_h;
-    env->psw_o = (result_h != 0 && result_h != -1) << 31;
+    if (env->regs[3] != 0) {
+        return 0;
+    }
+    env->psw_s = env->regs[6];
+    /* O: the result does not fit in 64 bits */
+    env->psw_o = int128_eq(result, int128_makes64(int128_getlo(result)))
+                 ? 0 : -1;
+    return 1;
 }
 
 /* RACW, RACL, RDACW, RDACL. ctl: shift[1:0], accumulator b2, long b3, RD b4 */
@@ -415,7 +445,7 @@ void HELPER(rac)(CPURXState *env, uint32_t ctl)
 void HELPER(satr)(CPURXState *env)
 {
     if (env->psw_o >> 31) {
-        if ((int)env->psw_s < 0) {
+        if ((int)env->psw_s >= 0) {
             env->regs[6] = 0x00000000;
             env->regs[5] = 0x7fffffff;
             env->regs[4] = 0xffffffff;
@@ -696,7 +726,6 @@ void HELPER(rstr)(CPURXState *env, uint32_t num)
 #define DCMR   1
 #define DECNT  2
 #define DEPC   3
-#define DPSW_DFX (1u << 30)
 
 static bool dfpu_holds_exception(CPURXState *env)
 {
@@ -710,41 +739,23 @@ static void dfpu_update_irq(CPURXState *env)
     qemu_set_irq(env->dfpu_irq, dfpu_holds_exception(env));
 }
 
-static void update_dpsw(CPURXState *env)
+/* Returns true if the destination has to stay unchanged. */
+static bool update_dpsw(CPURXState *env)
 {
-    int xcpt = get_float_exception_flags(&env->dfp_status);
-    uint32_t dpsw = env->dcr[DPSW];
-    uint32_t cause = 0, enable;
+    uint32_t old = env->dcr[DPSW];
+    bool xcpt = fp_record(&env->dfp_status, &env->dcr[DPSW]);
 
-    set_float_exception_flags(0, &env->dfp_status);
     if (dfpu_holds_exception(env)) {
-        return;
-    }
-    cause |= xcpt & float_flag_invalid ? 1 << 0 : 0;
-    cause |= xcpt & float_flag_overflow ? 1 << 1 : 0;
-    cause |= xcpt & float_flag_divbyzero ? 1 << 2 : 0;
-    cause |= xcpt & float_flag_underflow ? 1 << 3 : 0;
-    cause |= xcpt & float_flag_inexact ? 1 << 4 : 0;
-    enable = FIELD_EX32(dpsw, FPSW, ENABLE);
-    /* DFj accumulates only while DEj is 0. */
-    dpsw |= (cause & ~enable) << 26;
-    enable &= cause;
-    if ((xcpt & (float_flag_input_denormal_flushed
-                 | float_flag_output_denormal_flushed))
-        && !FIELD_EX32(dpsw, FPSW, DN)) {
-        cause |= 1 << 5;
-    }
-    dpsw = FIELD_DP32(dpsw, FPSW, CAUSE, cause);
-    dpsw = FIELD_DP32(dpsw, FPSW, FS, FIELD_EX32(dpsw, FPSW, FLAGS) != 0);
-    env->dcr[DPSW] = dpsw;
-
-    if (enable) {
+        /* DPSW and DEPC keep the first exception until EHS is cleared. */
+        env->dcr[DPSW] = old;
+    } else if (xcpt) {
         env->dcr[DEPC] = env->dfpu_pc;
         if (env->dcr[DECNT] & R_DECNT_EHM_MASK) {
             env->dcr[DECNT] |= R_DECNT_EHS_MASK;
             dfpu_update_irq(env);
         }
     }
+    return xcpt;
 }
 
 void HELPER(mvtdc)(CPURXState *env, uint32_t val, uint32_t dcr)
@@ -770,7 +781,8 @@ void HELPER(mvtdc)(CPURXState *env, uint32_t val, uint32_t dcr)
 enum { DOP_ADD = 0, DOP_SUB = 1, DOP_MUL = 2, DOP_DIV = 5 };
 
 /* dest = src2 op src */
-uint64_t HELPER(dop)(CPURXState *env, uint64_t src2, uint64_t src, uint32_t op)
+uint64_t HELPER(dop)(CPURXState *env, uint64_t dest, uint64_t src2,
+                     uint64_t src, uint32_t op)
 {
     uint64_t ret;
 
@@ -790,8 +802,7 @@ uint64_t HELPER(dop)(CPURXState *env, uint64_t src2, uint64_t src, uint32_t op)
     default:
         g_assert_not_reached();
     }
-    update_dpsw(env);
-    return ret;
+    return update_dpsw(env) ? dest : ret;
 }
 
 void HELPER(dcmp)(CPURXState *env, uint64_t src2, uint64_t src, uint32_t cm)
@@ -813,17 +824,17 @@ void HELPER(dcmp)(CPURXState *env, uint64_t src2, uint64_t src, uint32_t cm)
         res = rel == float_relation_less || rel == float_relation_equal;
         break;
     }
-    if (rel == float_relation_unordered && (cm == 4 || cm == 6)) {
-        float_raise(float_flag_invalid, &env->dfp_status);
+    if (!update_dpsw(env)) {
+        env->dcr[DCMR] = res;
     }
-    env->dcr[DCMR] = res;
-    update_dpsw(env);
 }
 
 /* The one operand conversions: op is bits 3-0 of the last opcode byte */
-uint64_t HELPER(dconv)(CPURXState *env, uint64_t src, uint32_t op)
+uint64_t HELPER(dconv)(CPURXState *env, uint64_t dest, uint64_t src,
+                       uint32_t op)
 {
     float_status *s = &env->dfp_status;
+    bool nan = float64_is_any_nan(src), neg = float64_is_neg(src);
     uint64_t ret;
 
     switch (op) {
@@ -832,25 +843,28 @@ uint64_t HELPER(dconv)(CPURXState *env, uint64_t src, uint32_t op)
         break;
     case 0x8:
         ret = (uint32_t)float64_to_int32_round_to_zero(src, s);
+        ret = nan ? nan_to_int(neg) : ret;
         break;
     case 0x9:
         ret = float64_to_uint32_round_to_zero(src, s);
+        ret = nan ? nan_to_uint(neg) : ret;
         break;
     case 0xc:
         ret = float64_to_float32(src, s);
         break;
     case 0xd:
         ret = (uint32_t)float64_to_int32(src, s);
+        ret = nan ? nan_to_int(neg) : ret;
         break;
     default:
         g_assert_not_reached();
     }
-    update_dpsw(env);
-    return ret;
+    return update_dpsw(env) ? dest : ret;
 }
 
 /* ITOD, FTOD, UTOD: op is bits 3-0 of the last opcode byte */
-uint64_t HELPER(todouble)(CPURXState *env, uint32_t src, uint32_t op)
+uint64_t HELPER(todouble)(CPURXState *env, uint64_t dest, uint32_t src,
+                          uint32_t op)
 {
     float_status *s = &env->dfp_status;
     uint64_t ret;
@@ -866,6 +880,5 @@ uint64_t HELPER(todouble)(CPURXState *env, uint32_t src, uint32_t op)
         ret = uint32_to_float64(src, s);
         break;
     }
-    update_dpsw(env);
-    return ret;
+    return update_dpsw(env) ? dest : ret;
 }

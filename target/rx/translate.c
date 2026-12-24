@@ -1757,38 +1757,61 @@ static bool trans_NOP(DisasContext *ctx, arg_NOP *a)
     return true;
 }
 
+/* Go on to the next instruction, or execute this one again if not done. */
+static void gen_string_end(DisasContext *ctx, TCGv_i32 done)
+{
+    tcg_gen_movcond_i32(TCG_COND_NE, cpu_pc, done, tcg_constant_i32(0),
+                        tcg_constant_i32(ctx->base.pc_next),
+                        tcg_constant_i32(ctx->pc));
+    ctx->base.is_jmp = DISAS_JUMP;
+}
+
 /* scmpu */
 static bool trans_SCMPU(DisasContext *ctx, arg_SCMPU *a)
 {
-    gen_helper_scmpu(tcg_env);
+    TCGv_i32 done = tcg_temp_new_i32();
+
+    gen_helper_scmpu(done, tcg_env);
+    gen_string_end(ctx, done);
     return true;
 }
 
 /* smovu */
 static bool trans_SMOVU(DisasContext *ctx, arg_SMOVU *a)
 {
-    gen_helper_smovu(tcg_env);
+    TCGv_i32 done = tcg_temp_new_i32();
+
+    gen_helper_smovu(done, tcg_env);
+    gen_string_end(ctx, done);
     return true;
 }
 
 /* smovf */
 static bool trans_SMOVF(DisasContext *ctx, arg_SMOVF *a)
 {
-    gen_helper_smovf(tcg_env);
+    TCGv_i32 done = tcg_temp_new_i32();
+
+    gen_helper_smovf(done, tcg_env);
+    gen_string_end(ctx, done);
     return true;
 }
 
 /* smovb */
 static bool trans_SMOVB(DisasContext *ctx, arg_SMOVB *a)
 {
-    gen_helper_smovb(tcg_env);
+    TCGv_i32 done = tcg_temp_new_i32();
+
+    gen_helper_smovb(done, tcg_env);
+    gen_string_end(ctx, done);
     return true;
 }
 
-#define STRING(op)                              \
-    do {                                        \
-        TCGv_i32 size = tcg_constant_i32(a->sz);    \
-        gen_helper_##op(tcg_env, size);         \
+#define STRING(op)                                              \
+    do {                                                        \
+        TCGv_i32 done = tcg_temp_new_i32();                     \
+                                                                \
+        gen_helper_##op(done, tcg_env, tcg_constant_i32(a->sz)); \
+        gen_string_end(ctx, done);                              \
     } while (0)
 
 /* suntile.<bwl> */
@@ -2604,12 +2627,13 @@ static bool trans_TRMVFC(DisasContext *ctx, arg_TRMVFC *a)
     return true;
 }
 
-/* DFPU operations need the PC for DEPC. */
+/* DFPU operations need the PC for DEPC, and may request an interrupt. */
 static bool dfpu_op(DisasContext *ctx)
 {
     if (!ctx->v3e) {
         return false;
     }
+    translator_io_start(&ctx->base);
     tcg_gen_st_i32(tcg_constant_i32(ctx->pc), tcg_env,
                    offsetof(CPURXState, dfpu_pc));
     return true;
@@ -2634,8 +2658,8 @@ static bool trans_DOP(DisasContext *ctx, arg_DOP *a)
     case 0x1: /* dsub */
     case 0x2: /* dmul */
     case 0x5: /* ddiv */
-        gen_helper_dop(cpu_dr[rd], tcg_env, cpu_dr[rs2], cpu_dr[rs],
-                       tcg_constant_i32(op));
+        gen_helper_dop(cpu_dr[rd], tcg_env, cpu_dr[rd], cpu_dr[rs2],
+                       cpu_dr[rs], tcg_constant_i32(op));
         return true;
     case 0x8: /* dcmpcm: rd is the condition */
         if (rd != 1 && rd != 2 && rd != 4 && rd != 6) {
@@ -2664,7 +2688,7 @@ static bool trans_DOP(DisasContext *ctx, arg_DOP *a)
         case 0x9: /* dtou */
         case 0xc: /* dtof */
         case 0xd: /* dround */
-            gen_helper_dconv(cpu_dr[rd], tcg_env, cpu_dr[rs2],
+            gen_helper_dconv(cpu_dr[rd], tcg_env, cpu_dr[rd], cpu_dr[rs2],
                              tcg_constant_i32(rs));
             return true;
         }
@@ -2703,8 +2727,8 @@ static bool trans_DMOV_to(DisasContext *ctx, arg_DMOV_to *a)
     case 0x9: /* itod */
     case 0xa: /* ftod */
     case 0xd: /* utod */
-        gen_helper_todouble(cpu_dr[a->rd], tcg_env, cpu_regs[a->rs],
-                            tcg_constant_i32(a->op));
+        gen_helper_todouble(cpu_dr[a->rd], tcg_env, cpu_dr[a->rd],
+                            cpu_regs[a->rs], tcg_constant_i32(a->op));
         return true;
     }
     return false;
@@ -2853,6 +2877,8 @@ static bool trans_DPOPM_l(DisasContext *ctx, arg_DPOPM_l *a)
     if (!ctx->v3e || a->rs + a->nm > 3) {
         return false;
     }
+    /* DECNT.EHS requests an interrupt. */
+    translator_io_start(&ctx->base);
     tmp = tcg_temp_new_i32();
     for (int i = a->rs; i <= a->rs + a->nm; i++) {
         pop(ctx, tmp);

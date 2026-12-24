@@ -15,7 +15,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(RenesasSCIBState, RENESAS_SCI_B)
 
 #define RENESAS_SCI_B_SIZE      0x100
-#define RENESAS_SCI_B_FIFO      32
+#define RENESAS_SCI_B_FIFO      16
 
 /* sysbus IRQs: RXI and TXI are pulses, TEI is a level */
 enum {
@@ -35,6 +35,8 @@ struct RenesasSCIBState {
     uint32_t regs[RENESAS_SCI_B_SIZE / 4];
     uint8_t rx[RENESAS_SCI_B_FIFO];
     unsigned rx_count;
+    bool rx_ready;              /* RFSR.DR */
+    QEMUTimer *rx_timer;
 
     /* Transmission: tx[] is TDR or the FIFO, tx_shift is in the shifter */
     QEMUTimer *tx_timer;

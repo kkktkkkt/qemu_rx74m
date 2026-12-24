@@ -1365,7 +1365,7 @@ static bool trans_FADD_mr(DisasContext *ctx, arg_FADD_mr *a)
 /* fcmp #imm, rd */
 static bool trans_FCMP_ir(DisasContext *ctx, arg_FCMP_ir *a)
 {
-    prt("fadd\t#%d,r%d", li(ctx, 0), a->rd);
+    prt("fcmp\t#%d,r%d", li(ctx, 0), a->rd);
     return true;
 }
 
@@ -1600,7 +1600,7 @@ static bool trans_SETPSW(DisasContext *ctx, arg_SETPSW *a)
 /* mvtipl #imm */
 static bool trans_MVTIPL(DisasContext *ctx, arg_MVTIPL *a)
 {
-    prt("movtipl\t#%d", a->imm);
+    prt("mvtipl\t#%d", a->imm);
     return true;
 }
 
